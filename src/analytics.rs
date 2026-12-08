@@ -254,6 +254,12 @@ pub fn filter_data(mut data: Value, start: Option<&str>, end: Option<&str>) -> V
         .filter(|v| (start..=end).contains(&x(v)))
         .cloned()
         .collect();
+    // the balance just before the range, so gains of its first event can be counted
+    let previous = all
+        .iter()
+        .filter(|v| x(v) < start)
+        .max_by_key(|v| (x(v), y(v)))
+        .map(y);
     series.sort_by_key(|v| (x(v), y(v)));
     if series.is_empty()
         && let Some(last) = all
@@ -279,6 +285,7 @@ pub fn filter_data(mut data: Value, start: Option<&str>, end: Option<&str>) -> V
     ann.sort_by_key(|v| x(v));
     data["series"] = json!(series);
     data["annotations"] = json!(ann);
+    data["previous"] = json!(previous);
     data
 }
 
@@ -509,6 +516,7 @@ mod tests {
             .map(|v| v["y"].as_i64().unwrap())
             .collect();
         assert_eq!(ys, vec![7, 9]);
+        assert_eq!(f["previous"], 5);
         assert_eq!(f["annotations"].as_array().unwrap().len(), 1);
 
         let f = filter_data(data.clone(), Some("2026-02-01"), Some("2026-02-02"));

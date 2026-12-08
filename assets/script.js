@@ -19,6 +19,7 @@ const state = {
     annotations: store.get("annotations", "true") === "true",
     data: null,
     dataTimer: null,
+    loaded: false,
 };
 
 function cssVar(name) {
@@ -147,11 +148,13 @@ async function loadStreamers() {
     } catch {
         return;
     }
+    const before = state.current;
     if (!state.streamers.some((s) => s.name === state.current)) {
         state.current = sortedFiltered()[0]?.name ?? null;
     }
     renderTotals();
     renderList();
+    if (state.current !== before) loadData(); // a channel appeared or the stored one is gone
 }
 
 function select(name) {
@@ -164,10 +167,9 @@ function select(name) {
 
 // ---------- range ----------
 
+// the inputs already hold local YYYY-MM-DD strings; send them as they are
 function range() {
-    const end = new Date($("end").value || isoDate(new Date()));
-    const start = $("start").value ? new Date($("start").value) : null;
-    return { start, end };
+    return { start: $("start").value, end: $("end").value || isoDate(new Date()) };
 }
 
 function applyPreset(days) {
@@ -190,6 +192,7 @@ function markPreset() {
 
 async function loadData() {
     clearTimeout(state.dataTimer);
+    state.loaded = true;
     const name = state.current;
     if (!name) {
         $("title").textContent = "No channels yet";
@@ -199,16 +202,17 @@ async function loadData() {
     }
     $("title").textContent = displayName(name);
     const { start, end } = range();
-    const q = new URLSearchParams({ endDate: isoDate(end) });
-    if (start) q.set("startDate", isoDate(start));
+    const q = new URLSearchParams({ endDate: end });
+    if (start) q.set("startDate", start);
     try {
         const res = await fetch(`json/${encodeURIComponent(name)}?${q}`);
         const data = await res.json();
+        if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
         if (name !== state.current) return; // switched while loading
         state.data = data;
         render(data);
     } catch (e) {
-        $("subtitle").textContent = `Could not load data: ${e}`;
+        if (name === state.current) $("subtitle").textContent = `Could not load data: ${e.message || e}`;
     }
     state.dataTimer = setTimeout(loadData, REFRESH_MS);
 }
@@ -220,19 +224,24 @@ function render(data) {
 
     const info = state.streamers.find((s) => s.name === state.current);
     const real = series.filter((p) => p.z !== "No Stream");
-    const first = real[0], last = real[real.length - 1];
-    const balance = last ? last.y : info?.points;
+    const last = real[real.length - 1];
+    // the balance at the end of the range: includes the flat "No Stream" fallback of quiet ranges
+    const end = series[series.length - 1];
+    const balance = end ? end.y : info?.points;
     $("stat-balance").textContent = balance != null ? fmt.format(balance) : "–";
 
-    const change = first && last ? last.y - first.y : 0;
+    // start from the balance before the range, so the first event in it counts too
+    const opening = data.previous ?? real[0]?.y;
+    const change = last ? last.y - opening : 0;
     const el = $("stat-change");
     el.textContent = real.length ? (change > 0 ? "+" : "") + fmt.format(change) : "–";
     el.className = change > 0 ? "up" : change < 0 ? "down" : "";
 
     const reasons = new Map();
     let earned = 0;
-    for (let i = 1; i < real.length; i++) {
-        const d = real[i].y - real[i - 1].y;
+    for (let i = 0; i < real.length; i++) {
+        const prev = i === 0 ? opening : real[i - 1].y;
+        const d = real[i].y - prev;
         if (d <= 0) continue;
         earned += d;
         const r = real[i].z || "Other";
@@ -275,7 +284,7 @@ function renderReasons(reasons, earned) {
 
 // ---------- log ----------
 
-const log = { open: false, paused: false, offset: 0, timer: null, MAX_LINES: 1500 };
+const log = { open: false, paused: false, offset: 0, timer: null, partial: "", MAX_LINES: 1500 };
 
 function lineClass(line) {
     if (/\bERROR\b/.test(line)) return "error";
@@ -304,7 +313,10 @@ function appendLog(text) {
     if (!text) return;
     const box = $("log");
     const frag = document.createDocumentFragment();
-    for (const line of text.split("\n")) {
+    // a response can end mid-line: keep the fragment for the next one
+    const lines = (log.partial + text).split("\n");
+    log.partial = lines.pop();
+    for (const line of lines) {
         if (!line) continue;
         const div = document.createElement("div");
         div.textContent = line;
@@ -378,6 +390,6 @@ chart.render().then(themeChart);
 $("end").value = isoDate(new Date());
 $("start").value = state.days > 0 ? isoDate(new Date(Date.now() - state.days * DAY)) : "";
 markPreset();
-loadStreamers().then(loadData);
+loadStreamers().then(() => state.loaded || loadData());
 setInterval(loadStreamers, REFRESH_MS);
 setLogOpen(store.get("logOpen", "false") === "true");
