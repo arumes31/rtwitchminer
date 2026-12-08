@@ -1,0 +1,10 @@
+target/
+.git/
+.github/
+cookies/
+logs/
+analytics/
+config.toml
+*.md
+!README.md
+graphify-out/

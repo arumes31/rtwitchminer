@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>rtwitchminer</title>
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><rect width='16' height='16' rx='3' fill='%239146ff'/></svg>">
+    <script src="assets/apexcharts.min.js"></script>
+    <script src="assets/jquery.min.js"></script>
+    <link href="assets/bulma.min.css" rel="stylesheet" />
+    <link id="dark-theme" href="assets/dark-theme.css" rel="stylesheet" />
+    <link href="assets/style.css" rel="stylesheet" />
+</head>
+
+<body style="height: 100vh;">
+    <div class="container has-text-centered" style="height: 100vh;">
+        <div class="columns" id="header">
+            <div class="column">
+                <h1 class="title" style="margin-top: 1rem;">rtwitchminer</h1>
+                <p class="subtitle is-6">
+                    <a href="https://github.com/arumes31/rtwitchminer" target="_blank" rel="noopener">GitHub</a>
+                    &middot; Rust port of
+                    <a href="https://github.com/rdavydov/Twitch-Channel-Points-Miner-v2" target="_blank" rel="noopener">Twitch-Channel-Points-Miner-v2</a>
+                    &middot; GPL-3.0
+                </p>
+            </div>
+        </div>
+
+        <div class="columns">
+            <div class="column is-narrow has-text-center">
+                <div class="dropdown">
+                    <div class="dropdown-trigger">
+                        <button class="button" aria-haspopup="true" aria-controls="dropdown-menu">
+                            <span id="sorting-by"></span>
+                            <span class="icon is-small" aria-hidden="true">&#9662;</span>
+                        </button>
+                    </div>
+                    <div class="dropdown-menu" id="dropdown-menu" role="menu">
+                        <div class="dropdown-content">
+                            <a href="#" class="dropdown-item" onClick="changeSortBy(this)">Name ascending</a>
+                            <a href="#" class="dropdown-item" onClick="changeSortBy(this)">Name descending</a>
+                            <a href="#" class="dropdown-item" onClick="changeSortBy(this)">Points ascending</a>
+                            <a href="#" class="dropdown-item" onClick="changeSortBy(this)">Points descending</a>
+                            <a href="#" class="dropdown-item" onClick="changeSortBy(this)">Last activity ascending</a>
+                            <a href="#" class="dropdown-item" onClick="changeSortBy(this)">Last activity descending</a>
+                        </div>
+                    </div>
+                </div>
+            </div>
+            <div class="column is-2 has-text-left">
+                <input class="input" type="date" id="startDate" aria-label="Start date">
+            </div>
+            <div class="column is-2 has-text-left">
+                <input class="input" type="date" id="endDate" aria-label="End date">
+            </div>
+            <div class="column has-text-right" style="margin: auto">
+                <button id="auto-update-log" title="Pause or resume log updates" aria-label="Pause or resume log updates">⏸️</button>
+                <label class="checkbox checkbox-label">
+                    Log
+                    <input type="checkbox" id="log">
+                </label>
+                <label class="checkbox checkbox-label">
+                    Annotations
+                    <input type="checkbox" checked="true" id="annotations">
+                </label>
+                <label class="checkbox checkbox-label">
+                    Dark mode
+                    <input type="checkbox" checked="true" id="dark-mode">
+                </label>
+                <label class="checkbox checkbox-label">
+                    Header
+                    <input type="checkbox" checked="true" id="toggle-header">
+                </label>
+            </div>
+        </div>
+        <div class="columns">
+            <div class="column is-narrow">
+                <div class="tabs">
+                    <ul id="streamers-list"></ul>
+                </div>
+            </div>
+            <div class="column">
+                <div class="box" id="chart" style="padding: 0.30rem;"></div>
+            </div>
+        </div>
+        <div class="columns">
+            <div class="column is-12">
+                <div class="box" id="log-box" style="padding: 0.30rem; display: none;">
+                    <pre id="log-content">Set save = true under [logger] to write logs to a file.&#10;</pre>
+                </div>
+            </div>
+        </div>
+    </div>
+</body>
+
+<script type="text/javascript">
+    function toggleDarkMode() {
+        var darkMode = $('#dark-mode').prop("checked")
+        $("#dark-theme").prop("disabled", !darkMode);
+        chart.updateOptions({
+            colors: darkMode === true ? ["#f9826c"] : ['#008ffb'],
+            chart: {
+                foreColor: darkMode === true ? "#fff" : '#373d3f'
+            },
+            tooltip: {
+                theme: darkMode === true ? "dark" : "light"
+            }
+        })
+    }
+    var refresh = parseInt("{{ refresh }}");
+    var daysAgo = parseInt("{{ daysAgo }}");
+</script>
+<script type="text/javascript" src="assets/script.js"></script>
+
+</html>

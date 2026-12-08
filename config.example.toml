@@ -1,0 +1,75 @@
+# rtwitchminer configuration. Copy to config.toml and edit.
+# Data lives next to the working directory: cookies/, analytics/<username>/, logs/.
+
+username = "your-twitch-login"
+claim_drops_startup = false            # claim every claimable drop in the inventory at startup
+priority = ["STREAK", "DROPS", "ORDER"] # ORDER, STREAK, DROPS, SUBSCRIBED, POINTS_ASCENDING, POINTS_DESCENDING
+disable_at_in_nickname = false          # also report chat mentions without the leading @
+
+streamers = ["examplestreamer"]         # watched in this order (order = priority)
+blacklist = []
+followers = false                       # also watch every channel you follow
+followers_order = "ASC"                 # ASC or DESC by follow date
+
+[logger]
+save = true                             # write logs/<username>.log, rotated daily
+console_level = "info"                  # error, warn, info, debug, trace
+file_level = "info"
+# time_zone = "Europe/Berlin"           # tz database name; default UTC
+less = false                            # shorter log lines
+keep_days = 7                           # rotated log files to keep, 0 = all
+
+[analytics]
+enabled = false
+host = "127.0.0.1"
+port = 5000
+refresh = 5                             # dashboard refresh, minutes
+days_ago = 7                            # default range shown
+
+# [discord]
+# webhook = "https://discord.com/api/webhooks/..."
+# events = ["STREAMER_ONLINE", "GAIN_FOR_RAID", "GAIN_FOR_CLAIM", "GAIN_FOR_WATCH", "BONUS_CLAIM",
+#           "MOMENT_CLAIM", "DROP_CLAIM", "BET_WIN", "BET_LOSE", "CHAT_MENTION"]
+
+# [telegram]
+# chat_id = 123456789
+# token = "123:abc"
+# events = ["BET_WIN", "BET_LOSE"]
+# disable_notification = false
+
+# [webhook]                             # sends ?event_name=...&message=...
+# endpoint = "https://example.com/hook"
+# method = "GET"                        # GET or POST
+# events = ["DROP_CLAIM"]
+
+# Defaults for every streamer.
+[streamer_settings]
+make_predictions = true
+follow_raid = true
+claim_drops = true
+claim_moments = true
+watch_streak = true
+community_goals = false
+chat = "ONLINE"                         # ALWAYS, NEVER, ONLINE, OFFLINE
+
+[streamer_settings.bet]
+strategy = "SMART"                      # MOST_VOTED, HIGH_ODDS, PERCENTAGE, SMART_MONEY, SMART, NUMBER_1..NUMBER_8
+percentage = 5                          # bet this % of your channel points
+percentage_gap = 20                     # SMART: gap between outcomes
+max_points = 50000
+minimum_points = 0                      # bet only with more points than this
+stealth_mode = false                    # never bet more than the current top bet
+delay_mode = "FROM_END"                 # FROM_START, FROM_END, PERCENTAGE
+delay = 6
+
+# [streamer_settings.bet.filter_condition]
+# by = "total_users"                    # percentage_users, odds_percentage, odds, top_points, total_users, total_points, decision_users, decision_points
+# where = "LTE"                         # GT, LT, GTE, LTE
+# value = 800
+
+# Per-streamer overrides: any field above, unset ones fall back to [streamer_settings].
+[streamer.examplestreamer]
+make_predictions = false
+
+[streamer.examplestreamer.bet]
+percentage = 2
