@@ -1,0 +1,25 @@
+# Rust build output
+/target/
+**/*.rs.bk
+*.pdb
+
+# Runtime data and secrets
+config.toml
+cookies/
+logs/
+analytics/
+*.log
+.env
+.env.*
+
+# Editors and OS
+.idea/
+.vscode/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+
+# Tooling
+graphify-out/
+.claude/settings.local.json
