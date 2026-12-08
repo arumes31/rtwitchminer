@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Result, anyhow, bail};
 use rand::Rng;
 use rand::distr::Alphanumeric;
 use regex::Regex;
@@ -163,12 +163,8 @@ impl Twitch {
         let file = cookies_dir.join(format!("{}.json", tw.login));
         match load_token(&file) {
             Some(t) => {
-                tw.user_id = tw.validate(&t).await.with_context(|| {
-                    format!(
-                        "saved token rejected; delete {} and log in again",
-                        file.display()
-                    )
-                })?;
+                // network errors pass through unchanged so a restart retries with the same token
+                tw.user_id = tw.validate(&t).await?;
                 tw.token = t;
             }
             None => {
@@ -192,12 +188,18 @@ impl Twitch {
             .send()
             .await?;
         if resp.status().as_u16() == 401 {
-            bail!("token is invalid or expired");
+            bail!(
+                "token is invalid or expired; delete cookies/{}.json and log in again",
+                self.login
+            );
         }
         let v: Value = resp.error_for_status()?.json().await?;
         let login = v["login"].as_str().unwrap_or_default();
         if !login.eq_ignore_ascii_case(&self.login) {
-            bail!("the token belongs to '{login}', not '{}'", self.login);
+            bail!(
+                "the token belongs to '{login}', not '{0}'; delete cookies/{0}.json and log in as {0}",
+                self.login
+            );
         }
         v["user_id"]
             .as_str()
@@ -332,7 +334,10 @@ impl Twitch {
                     Err(e) => debug!("client version: {e:#}"),
                 }
                 // retry in 5 minutes rather than trusting the old value for another hour
-                c.at = Instant::now().checked_sub(PAGE_CACHE - Duration::from_secs(300));
+                // shortcut: on a monotonic clock younger than 55 minutes this falls back to the full hour
+                c.at = Instant::now()
+                    .checked_sub(PAGE_CACHE - Duration::from_secs(300))
+                    .or(Some(Instant::now()));
             }
         }
         c.value.clone()
