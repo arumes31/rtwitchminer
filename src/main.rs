@@ -132,6 +132,27 @@ async fn main() -> Result<()> {
         None
     };
 
+    // dashboard first, so it is up during the slow streamer load
+    if let Some(a) = analytics.clone() {
+        let c = cfg.analytics.clone();
+        let prefix = cfg.username.clone();
+        tokio::spawn(async move {
+            if let Err(e) = analytics::serve(
+                a,
+                &c.host,
+                c.port,
+                c.refresh,
+                c.days_ago,
+                PathBuf::from("logs"),
+                prefix,
+            )
+            .await
+            {
+                error!("Analytics server stopped: {e:#}");
+            }
+        });
+    }
+
     // config streamers first (order = priority), then followers
     let mut logins: Vec<String> = Vec::new();
     let mut push = |l: String| {
@@ -189,26 +210,6 @@ async fn main() -> Result<()> {
     tokio::spawn(m.clone().minute_watcher());
     tokio::spawn(m.clone().refresh_context());
     pubsub::start(m.clone());
-
-    if let Some(a) = analytics {
-        let c = m.cfg.analytics.clone();
-        let prefix = m.cfg.username.clone();
-        tokio::spawn(async move {
-            if let Err(e) = analytics::serve(
-                a,
-                &c.host,
-                c.port,
-                c.refresh,
-                c.days_ago,
-                PathBuf::from("logs"),
-                prefix,
-            )
-            .await
-            {
-                error!("Analytics server stopped: {e:#}");
-            }
-        });
-    }
 
     shutdown_signal().await;
     info!("Shutting down");
