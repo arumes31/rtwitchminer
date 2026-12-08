@@ -103,13 +103,15 @@ impl Notifier {
 
 /// Sends, and on 429 waits as long as Discord asks before trying again (3 tries).
 async fn send_discord(req: reqwest::RequestBuilder) {
-    for _ in 0..3 {
+    for try_no in 1..=3 {
         let Some(attempt) = req.try_clone() else {
             return;
         };
         match attempt.send().await {
             Ok(r) if r.status() == reqwest::StatusCode::TOO_MANY_REQUESTS => {
-                tokio::time::sleep(retry_after(r.headers())).await;
+                if try_no < 3 {
+                    tokio::time::sleep(retry_after(r.headers())).await;
+                }
             }
             Ok(r) if !r.status().is_success() => {
                 return warn!("Discord notification failed: {}", r.status());

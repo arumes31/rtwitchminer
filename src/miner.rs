@@ -761,6 +761,14 @@ impl Miner {
                 if s.drops_condition() {
                     let game_id = s.stream.game_id().map(String::from);
                     let ids = s.stream.campaign_ids.clone();
+                    // a step not yet reported by the watch loop stays pending across syncs
+                    let unreported: Vec<String> = s
+                        .stream
+                        .campaigns
+                        .iter()
+                        .flat_map(|c| c.drops.iter().filter(|d| d.is_printable))
+                        .map(|d| d.id.clone())
+                        .collect();
                     // match by game id: the campaign and stream game objects carry different fields
                     s.stream.campaigns = campaigns
                         .iter()
@@ -771,6 +779,14 @@ impl Miner {
                         })
                         .cloned()
                         .collect();
+                    for d in s
+                        .stream
+                        .campaigns
+                        .iter_mut()
+                        .flat_map(|c| c.drops.iter_mut())
+                    {
+                        d.is_printable |= unreported.contains(&d.id);
+                    }
                 }
             }
             sleep(Duration::from_secs(60)).await;

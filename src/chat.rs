@@ -87,6 +87,8 @@ async fn run(
     }
     let mut pending: VecDeque<String> = channels.iter().cloned().collect();
     let mut tick = tokio::time::interval(JOIN_TICK);
+    // a stalled send must not release several join batches back to back
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last_msg = Instant::now();
     loop {
         tokio::select! {
@@ -95,12 +97,10 @@ async fn run(
                 if last_msg.elapsed() > Duration::from_secs(6 * 60) {
                     anyhow::bail!("no message for 6 minutes");
                 }
-                let batch: Vec<String> = pending
-                    .drain(..pending.len().min(JOINS_PER_TICK))
-                    .map(|c| format!("#{c}"))
-                    .collect();
-                if !batch.is_empty() {
-                    tx.send(Message::Text(format!("JOIN {}", batch.join(",")).into())).await?;
+                // one line per channel: 20 long logins in one line would pass IRC's 512 bytes
+                let batch: Vec<String> = pending.drain(..pending.len().min(JOINS_PER_TICK)).collect();
+                for ch in batch {
+                    tx.send(Message::Text(format!("JOIN #{ch}").into())).await?;
                 }
             }
             c = cmds.recv() => match c {
