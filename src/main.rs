@@ -1,0 +1,219 @@
+mod analytics;
+mod bet;
+mod chat;
+mod config;
+mod drops;
+mod miner;
+mod notify;
+mod pubsub;
+mod streamer;
+mod twitch;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
+
+use anyhow::{Context, Result};
+use chrono::Utc;
+use chrono_tz::Tz;
+use tracing::{error, info};
+use tracing_subscriber::fmt::format::Writer;
+use tracing_subscriber::fmt::time::FormatTime;
+use tracing_subscriber::prelude::*;
+use tracing_subscriber::{EnvFilter, fmt};
+
+use crate::config::Config;
+use crate::miner::{Miner, jitter};
+use crate::streamer::Streamer;
+use crate::twitch::Twitch;
+
+struct TzTime(Tz);
+
+impl FormatTime for TzTime {
+    fn format_time(&self, w: &mut Writer<'_>) -> std::fmt::Result {
+        write!(
+            w,
+            "{}",
+            Utc::now()
+                .with_timezone(&self.0)
+                .format("%d/%m/%y %H:%M:%S")
+        )
+    }
+}
+
+fn filter(level: &str) -> EnvFilter {
+    EnvFilter::new(format!("warn,rtwitchminer={level}"))
+}
+
+fn init_logging(
+    cfg: &Config,
+    logs_dir: &PathBuf,
+) -> Result<Option<tracing_appender::non_blocking::WorkerGuard>> {
+    let tz: Tz = match &cfg.logger.time_zone {
+        Some(name) => name
+            .parse()
+            .map_err(|e| anyhow::anyhow!("invalid time_zone {name}: {e}"))?,
+        None => Tz::UTC,
+    };
+    let console = fmt::layer()
+        .with_timer(TzTime(tz))
+        .with_target(false)
+        .with_filter(filter(&cfg.logger.console_level));
+    let (file, guard) = if cfg.logger.save {
+        let appender = tracing_appender::rolling::Builder::new()
+            .rotation(tracing_appender::rolling::Rotation::DAILY)
+            .filename_prefix(cfg.username.as_str())
+            .filename_suffix("log")
+            .max_log_files(if cfg.logger.keep_days == 0 {
+                usize::MAX
+            } else {
+                cfg.logger.keep_days
+            })
+            .build(logs_dir)
+            .context("creating log file")?;
+        let (writer, guard) = tracing_appender::non_blocking(appender);
+        let layer = fmt::layer()
+            .with_writer(writer)
+            .with_ansi(false)
+            .with_timer(TzTime(tz))
+            .with_target(false)
+            .with_filter(filter(&cfg.logger.file_level));
+        (Some(layer), Some(guard))
+    } else {
+        (None, None)
+    };
+    tracing_subscriber::registry()
+        .with(console)
+        .with(file)
+        .init();
+    Ok(guard)
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("SIGTERM handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let path = std::env::args()
+        .nth(1)
+        .or_else(|| std::env::var("RTM_CONFIG").ok())
+        .unwrap_or_else(|| "config.toml".into());
+    if path == "--version" || path == "-V" {
+        println!("rtwitchminer {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    let cfg = Config::load(&path)?;
+    let logs_dir = PathBuf::from("logs");
+    std::fs::create_dir_all(&logs_dir)?;
+    let _guard = init_logging(&cfg, &logs_dir)?;
+    info!(
+        "rtwitchminer {} starting for {}",
+        env!("CARGO_PKG_VERSION"),
+        cfg.username
+    );
+
+    let tw = Twitch::login(&cfg.username, &PathBuf::from("cookies")).await?;
+    let started = Instant::now();
+
+    let analytics = if cfg.analytics.enabled {
+        Some(Arc::new(analytics::Analytics::new(
+            PathBuf::from("analytics").join(&cfg.username),
+        )?))
+    } else {
+        None
+    };
+
+    // config streamers first (order = priority), then followers
+    let mut logins: Vec<String> = Vec::new();
+    let mut push = |l: String| {
+        let l = l.trim().to_lowercase();
+        if !l.is_empty()
+            && !cfg.blacklist.iter().any(|b| b.eq_ignore_ascii_case(&l))
+            && !logins.contains(&l)
+        {
+            logins.push(l);
+        }
+    };
+    cfg.streamers.iter().cloned().for_each(&mut push);
+    if cfg.followers {
+        let f = tw
+            .followers(cfg.followers_order == config::FollowersOrder::Desc)
+            .await;
+        info!("Load {} followers from your profile!", f.len());
+        f.into_iter().for_each(&mut push);
+    }
+
+    info!(
+        "Loading data for {} streamers. Please wait...",
+        logins.len()
+    );
+    let mut streamers = Vec::new();
+    for login in &logins {
+        jitter(0.3, 0.7).await;
+        match tw.channel_id(login).await {
+            Ok(id) => streamers.push(Streamer::new(login, id, cfg.settings_for(login))),
+            Err(e) => info!("{e}"),
+        }
+    }
+
+    let claim_startup = cfg.claim_drops_startup;
+    let m = Miner::new(cfg, tw, streamers, analytics.clone());
+    if claim_startup {
+        m.claim_all_drops_from_inventory().await;
+    }
+    for i in 0..m.streamers.len() {
+        jitter(0.3, 0.7).await;
+        m.load_channel_points_context(i).await;
+        m.check_streamer_online(i).await;
+        let mut s = m.s(i);
+        s.start_points = s.channel_points;
+        drop(s);
+        m.toggle_chat(i);
+    }
+
+    if m.streamers
+        .iter()
+        .any(|s| s.lock().unwrap().settings.claim_drops)
+    {
+        tokio::spawn(m.clone().sync_campaigns());
+    }
+    tokio::spawn(m.clone().minute_watcher());
+    tokio::spawn(m.clone().refresh_context());
+    pubsub::start(m.clone());
+
+    if let Some(a) = analytics {
+        let c = m.cfg.analytics.clone();
+        let prefix = m.cfg.username.clone();
+        tokio::spawn(async move {
+            if let Err(e) = analytics::serve(
+                a,
+                &c.host,
+                c.port,
+                c.refresh,
+                c.days_ago,
+                PathBuf::from("logs"),
+                prefix,
+            )
+            .await
+            {
+                error!("Analytics server stopped: {e:#}");
+            }
+        });
+    }
+
+    shutdown_signal().await;
+    info!("Shutting down");
+    m.report(started);
+    Ok(())
+}

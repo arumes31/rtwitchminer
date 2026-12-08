@@ -1,0 +1,492 @@
+//! Per-streamer point history in `analytics/<user>/<streamer>.json` (upstream format) and the dashboard server.
+
+use std::collections::HashMap;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
+
+use anyhow::Result;
+use axum::Router;
+use axum::extract::{Path as UrlPath, Query, State};
+use axum::http::{StatusCode, header};
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::get;
+use chrono::{NaiveDate, Utc};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tracing::{info, warn};
+
+pub struct Analytics {
+    dir: PathBuf,
+    write_lock: Mutex<()>,
+    summary_cache: Mutex<HashMap<String, (SystemTime, u64, i64, i64)>>,
+}
+
+fn now_ms() -> i64 {
+    // upstream truncates to whole seconds
+    Utc::now().timestamp() * 1000
+}
+
+/// Loads a streamer file. A corrupt file is moved aside instead of being overwritten, so history is never lost.
+fn load(path: &Path) -> Value {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return json!({});
+    };
+    if text.trim().is_empty() {
+        return json!({});
+    }
+    match serde_json::from_str::<Value>(&text) {
+        Ok(v) if v.is_object() => v,
+        _ => {
+            let aside = path.with_extension(format!("json.corrupt-{}", Utc::now().timestamp()));
+            warn!(
+                "{} is not valid JSON, moved to {}",
+                path.display(),
+                aside.display()
+            );
+            let _ = std::fs::rename(path, aside);
+            json!({})
+        }
+    }
+}
+
+impl Analytics {
+    pub fn new(dir: PathBuf) -> Result<Self> {
+        std::fs::create_dir_all(&dir)?;
+        Ok(Self {
+            dir,
+            write_lock: Mutex::new(()),
+            summary_cache: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn append(&self, streamer: &str, key: &str, item: Value) {
+        let path = self.dir.join(format!("{streamer}.json"));
+        let _guard = self.write_lock.lock().unwrap();
+        let mut data = load(&path);
+        match data[key].as_array_mut() {
+            Some(arr) => arr.push(item),
+            None => data[key] = json!([item]),
+        }
+        let tmp = path.with_extension("json.temp");
+        let res = serde_json::to_vec(&data)
+            .map_err(anyhow::Error::from)
+            .and_then(|bytes| Ok(std::fs::write(&tmp, bytes)?))
+            .and_then(|_| Ok(std::fs::rename(&tmp, &path)?));
+        if let Err(e) = res {
+            warn!("Cannot write {}: {e:#}", path.display());
+        }
+    }
+
+    /// Records the balance; `reason` like `WATCH_STREAK` becomes `Watch Streak`.
+    pub fn series(&self, streamer: &str, points: i64, reason: &str) {
+        self.append(
+            streamer,
+            "series",
+            json!({"x": now_ms(), "y": points, "z": title_case(reason)}),
+        );
+    }
+
+    pub fn annotation(&self, streamer: &str, event_type: &str, text: &str) {
+        let color = match event_type.to_uppercase().as_str() {
+            "WATCH_STREAK" => "#45c1ff",
+            "PREDICTION_MADE" => "#ffe045",
+            "WIN" => "#36b535",
+            "LOSE" => "#ff4545",
+            _ => return,
+        };
+        self.append(
+            streamer,
+            "annotations",
+            json!({"borderColor": color, "label": {"style": {"color": "#000", "background": color}, "text": text}, "x": now_ms()}),
+        );
+    }
+
+    fn streamer_files(&self) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(&self.dir)
+            .map(|rd| {
+                rd.filter_map(|e| e.ok())
+                    .filter(|e| e.path().is_file())
+                    .filter_map(|e| e.file_name().into_string().ok())
+                    .filter(|n| n.ends_with(".json"))
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        names
+    }
+
+    /// (last points, last activity) per file, cached by mtime and size so the list stays cheap.
+    fn summary(&self, name: &str) -> (i64, i64) {
+        let path = self.dir.join(name);
+        let Ok(meta) = std::fs::metadata(&path) else {
+            return (0, 0);
+        };
+        let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        if let Some(&(t, len, p, a)) = self.summary_cache.lock().unwrap().get(name) {
+            if t == mtime && len == meta.len() {
+                return (p, a);
+            }
+        }
+        let data: Value = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or(Value::Null);
+        let last = data["series"]
+            .as_array()
+            .and_then(|s| s.last())
+            .cloned()
+            .unwrap_or(Value::Null);
+        let (p, a) = (
+            last["y"].as_i64().unwrap_or(0),
+            last["x"].as_i64().unwrap_or(0),
+        );
+        self.summary_cache
+            .lock()
+            .unwrap()
+            .insert(name.to_string(), (mtime, meta.len(), p, a));
+        (p, a)
+    }
+}
+
+fn title_case(reason: &str) -> String {
+    reason
+        .replace('_', " ")
+        .split(' ')
+        .map(|w| {
+            let mut c = w.chars();
+            match c.next() {
+                Some(f) => f.to_uppercase().collect::<String>() + &c.as_str().to_lowercase(),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn day_ms(date: Option<&str>, end_of_day: bool) -> Option<i64> {
+    let d = NaiveDate::parse_from_str(date?, "%Y-%m-%d").ok()?;
+    let t = if end_of_day {
+        d.and_hms_opt(23, 59, 59)?
+    } else {
+        d.and_hms_opt(0, 0, 0)?
+    };
+    Some(t.and_utc().timestamp() * 1000)
+}
+
+/// Filters a streamer file to [start, end]. With no points in range, draws a flat "No Stream" line
+/// at the last balance before the range, like upstream.
+pub fn filter_data(mut data: Value, start: Option<&str>, end: Option<&str>) -> Value {
+    let start = day_ms(start, false).unwrap_or(0);
+    let end = day_ms(end, true)
+        .unwrap_or_else(|| day_ms(Some(&Utc::now().format("%Y-%m-%d").to_string()), true).unwrap());
+    let all: Vec<Value> = data["series"].as_array().cloned().unwrap_or_default();
+    let x = |v: &Value| v["x"].as_i64().unwrap_or(0);
+    let y = |v: &Value| v["y"].as_i64().unwrap_or(0);
+
+    let mut series: Vec<Value> = all
+        .iter()
+        .filter(|v| (start..=end).contains(&x(v)))
+        .cloned()
+        .collect();
+    series.sort_by_key(|v| (x(v), y(v)));
+    if series.is_empty() {
+        if let Some(last) = all
+            .iter()
+            .filter(|v| x(v) <= start)
+            .max_by_key(|v| (x(v), y(v)))
+        {
+            let b = y(last);
+            series = vec![
+                json!({"x": start, "y": b, "z": "No Stream"}),
+                json!({"x": end, "y": b, "z": "No Stream"}),
+            ];
+        }
+    }
+    let mut ann: Vec<Value> = data["annotations"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter(|v| (start..=end).contains(&x(v)))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    ann.sort_by_key(|v| x(v));
+    data["series"] = json!(series);
+    data["annotations"] = json!(ann);
+    data
+}
+
+// ---------- HTTP server ----------
+
+struct Web {
+    analytics: Arc<Analytics>,
+    logs_dir: PathBuf,
+    log_prefix: String,
+    refresh_ms: u64,
+    days_ago: u64,
+}
+
+const CHARTS_HTML: &str = include_str!("../assets/charts.html");
+
+fn asset(name: &str) -> Option<(&'static str, &'static [u8])> {
+    Some(match name {
+        "script.js" => ("text/javascript", include_bytes!("../assets/script.js")),
+        "style.css" => ("text/css", include_bytes!("../assets/style.css")),
+        "dark-theme.css" => ("text/css", include_bytes!("../assets/dark-theme.css")),
+        "apexcharts.min.js" => (
+            "text/javascript",
+            include_bytes!("../assets/vendor/apexcharts.min.js"),
+        ),
+        "jquery.min.js" => (
+            "text/javascript",
+            include_bytes!("../assets/vendor/jquery.min.js"),
+        ),
+        "bulma.min.css" => ("text/css", include_bytes!("../assets/vendor/bulma.min.css")),
+        _ => return None,
+    })
+}
+
+pub async fn serve(
+    analytics: Arc<Analytics>,
+    host: &str,
+    port: u16,
+    refresh_min: u64,
+    days_ago: u64,
+    logs_dir: PathBuf,
+    log_prefix: String,
+) -> Result<()> {
+    let state = Arc::new(Web {
+        analytics,
+        logs_dir,
+        log_prefix,
+        refresh_ms: refresh_min * 60_000,
+        days_ago: days_ago.min(365 * 15),
+    });
+    let app = Router::new()
+        .route("/", get(index))
+        .route("/assets/{file}", get(static_file))
+        .route("/streamers", get(streamers))
+        .route("/json/{streamer}", get(streamer_json))
+        .route("/log", get(log_tail))
+        .with_state(state);
+    let listener = tokio::net::TcpListener::bind((host, port)).await?;
+    info!("Analytics running on http://{host}:{port}/");
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+
+async fn index(State(w): State<Arc<Web>>) -> Html<String> {
+    Html(
+        CHARTS_HTML
+            .replace("{{ refresh }}", &w.refresh_ms.to_string())
+            .replace("{{ daysAgo }}", &w.days_ago.to_string()),
+    )
+}
+
+async fn static_file(UrlPath(file): UrlPath<String>) -> Response {
+    match asset(&file) {
+        Some((mime, body)) => (
+            [
+                (header::CONTENT_TYPE, mime),
+                (header::CACHE_CONTROL, "max-age=86400"),
+            ],
+            body,
+        )
+            .into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn streamers(State(w): State<Arc<Web>>) -> Response {
+    let a = w.analytics.clone();
+    let list = tokio::task::spawn_blocking(move || {
+        a.streamer_files()
+            .into_iter()
+            .map(|name| {
+                let (points, last) = a.summary(&name);
+                json!({"name": name, "points": points, "last_activity": last})
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    .unwrap_or_default();
+    axum::Json(list).into_response()
+}
+
+#[derive(Deserialize)]
+struct Range {
+    #[serde(rename = "startDate")]
+    start: Option<String>,
+    #[serde(rename = "endDate")]
+    end: Option<String>,
+}
+
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-')
+        && !name.contains("..")
+}
+
+async fn streamer_json(
+    State(w): State<Arc<Web>>,
+    UrlPath(streamer): UrlPath<String>,
+    Query(r): Query<Range>,
+) -> Response {
+    let name = if streamer.ends_with(".json") {
+        streamer
+    } else {
+        format!("{streamer}.json")
+    };
+    if !valid_name(&name) {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(json!({"error": "invalid name"})),
+        )
+            .into_response();
+    }
+    let path = w.analytics.dir.join(&name);
+    let res = tokio::task::spawn_blocking(move || -> Result<Value, (StatusCode, String)> {
+        let text = std::fs::read_to_string(&path)
+            .map_err(|_| (StatusCode::NOT_FOUND, format!("File '{name}' not found.")))?;
+        let data: Value = serde_json::from_str(&text).map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Error decoding JSON in file '{name}': {e}"),
+            )
+        })?;
+        Ok(filter_data(data, r.start.as_deref(), r.end.as_deref()))
+    })
+    .await
+    .unwrap_or_else(|e| Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())));
+    match res {
+        Ok(v) => axum::Json(v).into_response(),
+        Err((code, msg)) => (code, axum::Json(json!({"error": msg}))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct LogQuery {
+    #[serde(rename = "lastIndex")]
+    last_index: Option<u64>,
+}
+
+const LOG_FIRST_CHUNK: u64 = 64 * 1024;
+
+/// Sends log bytes after `lastIndex` (a byte offset) and the next offset in `X-Log-Offset`.
+/// The first call only gets the tail, not the whole file.
+async fn log_tail(State(w): State<Arc<Web>>, Query(q): Query<LogQuery>) -> Response {
+    let dir = w.logs_dir.clone();
+    let prefix = w.log_prefix.clone();
+    let res = tokio::task::spawn_blocking(move || -> std::io::Result<(Vec<u8>, u64)> {
+        let newest = std::fs::read_dir(&dir)?
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+            .max_by_key(|e| {
+                e.metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(SystemTime::UNIX_EPOCH)
+            })
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no log file"))?;
+        let mut f = std::fs::File::open(newest.path())?;
+        let len = f.metadata()?.len();
+        let from = match q.last_index {
+            Some(i) if i > 0 && i <= len => i,
+            _ => len.saturating_sub(LOG_FIRST_CHUNK),
+        };
+        f.seek(SeekFrom::Start(from))?;
+        let mut buf = Vec::new();
+        f.take(4 * 1024 * 1024).read_to_end(&mut buf)?;
+        Ok((buf, from))
+    })
+    .await;
+    match res {
+        Ok(Ok((buf, from))) => {
+            let next = from + buf.len() as u64;
+            (
+                [
+                    (
+                        header::CONTENT_TYPE,
+                        "text/plain; charset=utf-8".to_string(),
+                    ),
+                    (
+                        header::HeaderName::from_static("x-log-offset"),
+                        next.to_string(),
+                    ),
+                ],
+                String::from_utf8_lossy(&buf).into_owned(),
+            )
+                .into_response()
+        }
+        _ => (StatusCode::NOT_FOUND, "Log file not found.").into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn title_case_reason() {
+        assert_eq!(title_case("WATCH_STREAK"), "Watch Streak");
+        assert_eq!(title_case("Spent"), "Spent");
+    }
+
+    #[test]
+    fn filter_range_and_no_stream_fallback() {
+        let day = day_ms(Some("2026-01-10"), false).unwrap();
+        let data = json!({"series": [
+            {"x": day - 1000, "y": 5, "z": "Watch"},
+            {"x": day + 2000, "y": 9, "z": "Watch"},
+            {"x": day + 1000, "y": 7, "z": "Claim"}
+        ], "annotations": [{"x": day + 5, "label": {}}, {"x": day - 5, "label": {}}]});
+        let f = filter_data(data.clone(), Some("2026-01-10"), Some("2026-01-10"));
+        let ys: Vec<i64> = f["series"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["y"].as_i64().unwrap())
+            .collect();
+        assert_eq!(ys, vec![7, 9]);
+        assert_eq!(f["annotations"].as_array().unwrap().len(), 1);
+
+        let f = filter_data(data.clone(), Some("2026-02-01"), Some("2026-02-02"));
+        let s = f["series"].as_array().unwrap();
+        assert_eq!(s.len(), 2);
+        assert_eq!(s[0]["y"], 9);
+        assert_eq!(s[0]["z"], "No Stream");
+
+        let f = filter_data(data, Some("2025-01-01"), Some("2025-01-02"));
+        assert!(f["series"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn append_and_recover_corrupt_file() {
+        let dir = std::env::temp_dir().join(format!("rtm-test-{}", std::process::id()));
+        let a = Analytics::new(dir.clone()).unwrap();
+        std::fs::write(dir.join("s.json"), "").unwrap();
+        a.series("s", 10, "WATCH");
+        a.annotation("s", "WIN", "won");
+        a.annotation("s", "OTHER", "ignored");
+        let v: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("s.json")).unwrap()).unwrap();
+        assert_eq!(v["series"][0]["z"], "Watch");
+        assert_eq!(v["annotations"].as_array().unwrap().len(), 1);
+        assert_eq!(a.summary("s.json").0, 10);
+
+        std::fs::write(dir.join("c.json"), "{broken").unwrap();
+        a.series("c", 1, "CLAIM");
+        assert!(std::fs::read_dir(&dir).unwrap().any(|e| {
+            e.unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("c.json.corrupt-")
+        }));
+        assert!(!valid_name("../x.json"));
+        std::fs::remove_dir_all(dir).ok();
+    }
+}
