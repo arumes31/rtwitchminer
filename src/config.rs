@@ -361,12 +361,26 @@ impl Config {
     pub fn load(path: &str) -> Result<Self> {
         let text =
             std::fs::read_to_string(path).with_context(|| format!("reading config {path}"))?;
-        let cfg: Config =
+        let mut cfg: Config =
             toml::from_str(&text).with_context(|| format!("parsing config {path}"))?;
         if cfg.username.trim().is_empty() || cfg.username == "your-twitch-username" {
             bail!("set `username` in {path}");
         }
+        cfg.normalize_overrides()?;
         Ok(cfg)
+    }
+
+    /// Logins are matched lowercase, so override keys are too.
+    fn normalize_overrides(&mut self) -> Result<()> {
+        let mut out = HashMap::new();
+        for (k, v) in std::mem::take(&mut self.streamer) {
+            let key = k.trim().to_lowercase();
+            if out.insert(key.clone(), v).is_some() {
+                bail!("[streamer.{key}] is configured more than once");
+            }
+        }
+        self.streamer = out;
+        Ok(())
     }
 
     pub fn settings_for(&self, login: &str) -> StreamerSettings {
@@ -381,6 +395,27 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn override_keys_are_case_insensitive() {
+        let mut cfg: Config = toml::from_str(
+            "username = \"u\"
+[streamer.SomeOne]
+make_predictions = false
+",
+        )
+        .unwrap();
+        cfg.normalize_overrides().unwrap();
+        assert!(!cfg.settings_for("someone").make_predictions);
+        let mut dup: Config = toml::from_str(
+            "username = \"u\"
+[streamer.A]
+[streamer.a]
+",
+        )
+        .unwrap();
+        assert!(dup.normalize_overrides().is_err());
+    }
 
     #[test]
     fn example_config_parses_and_overrides_merge() {

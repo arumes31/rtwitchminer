@@ -182,7 +182,7 @@ impl Bet {
         };
         let value = match f.by {
             OutcomeKey::TotalUsers | OutcomeKey::TotalPoints => {
-                self.outcomes.iter().take(2).map(|o| o.get(f.by)).sum()
+                self.outcomes.iter().map(|o| o.get(f.by)).sum()
             }
             _ => {
                 let idx = self.decision.as_ref().map_or(0, |d| d.choice);
@@ -291,6 +291,18 @@ mod tests {
             value: 2.0,
         });
         assert_eq!(b.skip(), (true, 1.33));
+
+        // totals cover every outcome, not just the first two
+        b.outcomes.push(Outcome {
+            total_users: 900,
+            ..Default::default()
+        });
+        b.settings.filter_condition = Some(FilterCondition {
+            by: OutcomeKey::TotalUsers,
+            condition: Condition::Lte,
+            value: 500.0,
+        });
+        assert_eq!(b.skip(), (true, 1000.0));
     }
 
     #[test]

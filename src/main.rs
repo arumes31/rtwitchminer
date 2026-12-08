@@ -180,9 +180,22 @@ async fn main() -> Result<()> {
     let mut streamers = Vec::new();
     for login in &logins {
         jitter(0.3, 0.7).await;
-        match tw.channel_id(login).await {
-            Ok(id) => streamers.push(Streamer::new(login, id, cfg.settings_for(login))),
-            Err(e) => info!("{e}"),
+        let mut attempt = 0;
+        let id = loop {
+            match tw.channel_id(login).await {
+                Ok(id) => break id,
+                // a failed request is not a missing channel: retry, then give up and let the restart policy retry
+                Err(e) if attempt < 3 => {
+                    attempt += 1;
+                    info!("{e:#}, retrying");
+                    tokio::time::sleep(std::time::Duration::from_secs(5 * attempt)).await;
+                }
+                Err(e) => return Err(e),
+            }
+        };
+        match id {
+            Some(id) => streamers.push(Streamer::new(login, id, cfg.settings_for(login))),
+            None => info!("Streamer {login} does not exist"),
         }
     }
 

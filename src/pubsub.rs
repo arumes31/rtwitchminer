@@ -138,9 +138,8 @@ async fn run_once(m: &Arc<Miner>, n: usize, topics: &[Topic]) -> anyhow::Result<
                             continue;
                         }
                         last_msg = Some(key);
-                        let m = m.clone();
-                        // handlers may await GQL calls; keep reading meanwhile
-                        tokio::spawn(async move { handle(&m, msg).await });
+                        // state changes apply in receive order; only GQL follow-ups run in the background
+                        handle(m, msg);
                     }
                     _ => {}
                 }
@@ -210,7 +209,16 @@ fn ts(s: &str) -> Timestamp {
     s.parse().unwrap_or_else(|_| Timestamp::now())
 }
 
-async fn handle(m: &Arc<Miner>, msg: PubsubMessage) {
+/// Runs a slow follow-up (a GQL call) without blocking the read loop.
+fn later<F, Fut>(m: &Arc<Miner>, f: F)
+where
+    F: FnOnce(Arc<Miner>) -> Fut,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    tokio::spawn(f(m.clone()));
+}
+
+fn handle(m: &Arc<Miner>, msg: PubsubMessage) {
     let Some(i) = m.index_of(&msg.channel_id) else {
         return;
     };
@@ -225,6 +233,7 @@ async fn handle(m: &Arc<Miner>, msg: PubsubMessage) {
             let login = {
                 let mut s = m.s(i);
                 s.channel_points = balance;
+                s.points_rev += 1;
                 s.login.clone()
             };
             if let Some(a) = &m.analytics {
@@ -256,26 +265,30 @@ async fn handle(m: &Arc<Miner>, msg: PubsubMessage) {
             }
         }
         ("community-points-user-v1", "claim-available") => {
-            if let Some(id) = d["claim"]["id"].as_str() {
-                m.claim_bonus(i, id).await;
+            if let Some(id) = d["claim"]["id"].as_str().map(String::from) {
+                later(m, move |m| async move { m.claim_bonus(i, &id).await });
             }
         }
         ("video-playback-by-id", "stream-up") => m.s(i).stream_up = Some(Instant::now()),
         ("video-playback-by-id", "stream-down") => m.set_offline(i),
         ("video-playback-by-id", "viewcount") => {
             if m.s(i).stream_up_elapsed() {
-                m.check_streamer_online(i).await;
+                later(m, move |m| async move { m.check_streamer_online(i).await });
             }
         }
         ("raid", "raid_update_v2") => {
             let raid = &msg.message["raid"];
             if let (Some(id), Some(target)) = (raid["id"].as_str(), raid["target_login"].as_str()) {
-                m.join_raid(i, id, target).await;
+                let (id, target) = (id.to_string(), target.to_string());
+                later(
+                    m,
+                    move |m| async move { m.join_raid(i, &id, &target).await },
+                );
             }
         }
         ("community-moments-channel-v1", "active") => {
-            if let Some(id) = d["moment_id"].as_str() {
-                m.claim_moment(i, id).await;
+            if let Some(id) = d["moment_id"].as_str().map(String::from) {
+                later(m, move |m| async move { m.claim_moment(i, &id).await });
             }
         }
         ("predictions-channel-v1", kind) => prediction_channel(m, i, kind, d, &msg.timestamp),
@@ -298,7 +311,9 @@ async fn handle(m: &Arc<Miner>, msg: PubsubMessage) {
                 }
             }
             if kind != "community-goal-deleted" {
-                m.contribute_to_community_goals(i).await;
+                later(m, move |m| async move {
+                    m.contribute_to_community_goals(i).await
+                });
             }
         }
         _ => {}

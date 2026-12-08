@@ -30,26 +30,29 @@ fn now_ms() -> i64 {
     Timestamp::now().as_second() * 1000
 }
 
-/// Loads a streamer file. A corrupt file is moved aside instead of being overwritten, so history is never lost.
-fn load(path: &Path) -> Value {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return json!({});
+/// Loads a streamer file. Unreadable files are an error (never overwritten); a corrupt file is
+/// moved aside first, and only a successful move lets the write start fresh.
+fn load(path: &Path) -> Result<Value> {
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(json!({})),
+        Err(e) => return Err(e.into()),
     };
-    if text.trim().is_empty() {
-        return json!({});
+    if bytes.iter().all(u8::is_ascii_whitespace) {
+        return Ok(json!({}));
     }
-    match serde_json::from_str::<Value>(&text) {
-        Ok(v) if v.is_object() => v,
+    match serde_json::from_slice::<Value>(&bytes) {
+        Ok(v) if v.is_object() => Ok(v),
         _ => {
             let aside =
                 path.with_extension(format!("json.corrupt-{}", Timestamp::now().as_second()));
+            std::fs::rename(path, &aside)?;
             warn!(
                 "{} is not valid JSON, moved to {}",
                 path.display(),
                 aside.display()
             );
-            let _ = std::fs::rename(path, aside);
-            json!({})
+            Ok(json!({}))
         }
     }
 }
@@ -67,16 +70,16 @@ impl Analytics {
     fn append(&self, streamer: &str, key: &str, item: Value) {
         let path = self.dir.join(format!("{streamer}.json"));
         let _guard = self.write_lock.lock().unwrap();
-        let mut data = load(&path);
-        match data[key].as_array_mut() {
-            Some(arr) => arr.push(item),
-            None => data[key] = json!([item]),
-        }
-        let tmp = path.with_extension("json.temp");
-        let res = serde_json::to_vec(&data)
-            .map_err(anyhow::Error::from)
-            .and_then(|bytes| Ok(std::fs::write(&tmp, bytes)?))
-            .and_then(|_| Ok(std::fs::rename(&tmp, &path)?));
+        let res = load(&path).and_then(|mut data| {
+            match data[key].as_array_mut() {
+                Some(arr) => arr.push(item),
+                None => data[key] = json!([item]),
+            }
+            let tmp = path.with_extension("json.temp");
+            std::fs::write(&tmp, serde_json::to_vec(&data)?)?;
+            std::fs::rename(&tmp, &path)?;
+            Ok(())
+        });
         if let Err(e) = res {
             warn!("Cannot write {}: {e:#}", path.display());
         }

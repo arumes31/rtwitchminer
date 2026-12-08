@@ -92,7 +92,8 @@ fn spawn(req: reqwest::RequestBuilder, name: &'static str) {
             Ok(r) if !r.status().is_success() => {
                 warn!("{name} notification failed: {}", r.status())
             }
-            Err(e) => warn!("{name} notification failed: {e}"),
+            // the URL can hold a bot token or webhook secret
+            Err(e) => warn!("{name} notification failed: {}", e.without_url()),
             _ => {}
         }
     });

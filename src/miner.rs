@@ -128,9 +128,10 @@ impl Miner {
 
     // ---------- online state ----------
 
-    /// Refreshes stream info. Ok(true) online, Ok(false) offline, Err on request failure.
-    async fn update_stream(&self, i: usize) -> anyhow::Result<bool> {
-        let (login, channel_id, online, required, drops) = {
+    /// Refreshes stream info and the online state. A refresh that raced with an online/offline
+    /// change (for example a PubSub stream-down) is dropped.
+    pub async fn check_streamer_online(&self, i: usize) {
+        let (login, channel_id, online, required, drops, rev, recent_offline) = {
             let s = self.s(i);
             (
                 s.login.clone(),
@@ -138,11 +139,45 @@ impl Miner {
                 s.is_online,
                 s.stream.update_required(),
                 s.settings.claim_drops,
+                s.state_rev,
+                s.offline_at
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(60)),
             )
         };
-        if online && !required {
-            return Ok(true);
+        if recent_offline || (online && !required) {
+            return;
         }
+        let info = match self.fetch_stream(&login, &channel_id, drops).await {
+            Ok(info) => info,
+            Err(e) => return debug!("{e:#}"),
+        };
+        let changed = {
+            let mut s = self.s(i);
+            if s.state_rev != rev {
+                return;
+            }
+            match &info {
+                Some((user, campaign_ids)) => {
+                    s.stream
+                        .update(user, &self.tw.user_id, &channel_id, &login, drops);
+                    s.stream.campaign_ids = campaign_ids.clone();
+                    s.set_online()
+                }
+                None => s.set_offline(),
+            }
+        };
+        if changed {
+            self.announce_state(i);
+        }
+    }
+
+    /// Ok(Some(user, campaign ids)) when live, Ok(None) when offline, Err on request failure.
+    async fn fetch_stream(
+        &self,
+        login: &str,
+        channel_id: &str,
+        drops: bool,
+    ) -> anyhow::Result<Option<(Value, Vec<String>)>> {
         let r = self
             .tw
             .gql(ops::STREAM_INFO, json!({"channel": login}))
@@ -152,7 +187,7 @@ impl Miner {
             anyhow::bail!("invalid stream info for {login}");
         }
         if user["stream"].is_null() {
-            return Ok(false);
+            return Ok(None);
         }
         let campaign_ids = if drops && user["broadcastSettings"]["game"]["id"].is_string() {
             let r = self
@@ -170,44 +205,27 @@ impl Miner {
         } else {
             Vec::new()
         };
-        let mut s = self.s(i);
-        s.stream
-            .update(user, &self.tw.user_id, &channel_id, &login, drops);
-        s.stream.campaign_ids = campaign_ids;
-        Ok(true)
-    }
-
-    pub async fn check_streamer_online(&self, i: usize) {
-        if self
-            .s(i)
-            .offline_at
-            .is_some_and(|t| t.elapsed() < Duration::from_secs(60))
-        {
-            return;
-        }
-        match self.update_stream(i).await {
-            Ok(true) => self.set_online(i),
-            Ok(false) => self.set_offline(i),
-            Err(e) => debug!("{e:#}"),
-        }
-    }
-
-    pub fn set_online(&self, i: usize) {
-        let changed = self.s(i).set_online();
-        if changed {
-            let msg = format!("{} is Online!", self.s(i));
-            self.event(Event::StreamerOnline, &msg);
-            self.toggle_chat(i);
-        }
+        Ok(Some((user.clone(), campaign_ids)))
     }
 
     pub fn set_offline(&self, i: usize) {
         let changed = self.s(i).set_offline();
         if changed {
-            let msg = format!("{} is Offline!", self.s(i));
-            self.event(Event::StreamerOffline, &msg);
-            self.toggle_chat(i);
+            self.announce_state(i);
         }
+    }
+
+    fn announce_state(&self, i: usize) {
+        let (online, desc) = {
+            let s = self.s(i);
+            (s.is_online, s.to_string())
+        };
+        if online {
+            self.event(Event::StreamerOnline, &format!("{desc} is Online!"));
+        } else {
+            self.event(Event::StreamerOffline, &format!("{desc} is Offline!"));
+        }
+        self.toggle_chat(i);
     }
 
     pub fn toggle_chat(&self, i: usize) {
@@ -246,9 +264,9 @@ impl Miner {
     // ---------- points ----------
 
     pub async fn load_channel_points_context(&self, i: usize) {
-        let (login, goals_enabled) = {
+        let (login, goals_enabled, points_rev) = {
             let s = self.s(i);
-            (s.login.clone(), s.settings.community_goals)
+            (s.login.clone(), s.settings.community_goals, s.points_rev)
         };
         let r = self
             .tw
@@ -263,7 +281,10 @@ impl Miner {
         let claim = cp["availableClaim"]["id"].as_str().map(String::from);
         {
             let mut s = self.s(i);
-            s.channel_points = balance;
+            // a PubSub balance that arrived during the request is newer
+            if s.points_rev == points_rev {
+                s.channel_points = balance;
+            }
             s.multipliers = cp["activeMultipliers"]
                 .as_array()
                 .map(|a| a.iter().filter_map(|m| m["factor"].as_f64()).collect())
@@ -390,8 +411,9 @@ impl Miner {
                     json!({"input": {"amount": amount, "channelID": channel_id, "goalID": goal_id, "transactionID": hex_token(16)}}),
                 )
                 .await;
-            let err = &r["data"]["contributeCommunityPointsCommunityGoal"]["error"];
-            if err.is_null() && !r.is_null() {
+            let result = &r["data"]["contributeCommunityPointsCommunityGoal"];
+            let err = &result["error"];
+            if result.is_object() && err.is_null() && r["errors"].is_null() {
                 info!("Contributed {amount} channel points to community goal '{title}'");
                 self.s(i).channel_points -= amount;
             } else {
@@ -414,7 +436,20 @@ impl Miner {
         else {
             return;
         };
-        let balance = self.s(i).channel_points;
+        let (balance, minimum) = {
+            let s = self.s(i);
+            (s.channel_points, s.settings.bet.minimum_points)
+        };
+        // the balance may have dropped since the bet was scheduled
+        if balance <= minimum {
+            self.event(
+                Event::BetFilters,
+                &format!(
+                    "Only {balance} channel points left and the minimum for bet is: {minimum}"
+                ),
+            );
+            return;
+        }
         let (status, label, decision, skip, filter) = {
             let mut preds = self.predictions.lock().unwrap();
             let Some(p) = preds.get_mut(&event_id) else {
@@ -508,6 +543,7 @@ impl Miner {
             }
             let cands: Vec<Candidate> = online
                 .iter()
+                .filter(|&&i| self.s(i).is_online) // the refresh above may have taken some offline
                 .map(|&i| {
                     let s = self.s(i);
                     Candidate {
@@ -520,6 +556,11 @@ impl Miner {
                 })
                 .collect();
             let watching = pick_watching(&self.cfg.priority, &cands);
+            for c in &cands {
+                if !watching.contains(&c.index) {
+                    self.s(c.index).stream.pause_watch();
+                }
+            }
             if watching.is_empty() {
                 sleep(Duration::from_secs(20)).await;
                 continue;
@@ -528,13 +569,25 @@ impl Miner {
                 let next = Instant::now() + Duration::from_secs(20) / watching.len() as u32;
                 let (login, payload) = {
                     let s = self.s(i);
-                    (s.login.clone(), s.stream.payload.clone())
+                    // an earlier send may have yielded to a stream-down
+                    (
+                        s.login.clone(),
+                        s.stream.payload.clone().filter(|_| s.is_online),
+                    )
                 };
                 if let Some(payload) = payload {
-                    match self.tw.send_minute_watched(&login, &payload).await {
-                        Ok(true) => self.after_minute_watched(i),
-                        Ok(false) => debug!("minute watched for {login} not accepted"),
-                        Err(e) => error!("Error while trying to send minute watched: {e:#}"),
+                    let ok = match self.tw.send_minute_watched(&login, &payload).await {
+                        Ok(ok) => ok,
+                        Err(e) => {
+                            error!("Error while trying to send minute watched: {e:#}");
+                            false
+                        }
+                    };
+                    if ok {
+                        self.after_minute_watched(i);
+                    } else {
+                        debug!("minute watched for {login} not accepted");
+                        self.s(i).stream.pause_watch();
                     }
                 }
                 tokio::time::sleep_until(next.into()).await;

@@ -126,6 +126,11 @@ impl Stream {
         self.minute_watched_at = None;
     }
 
+    /// Watch time only accrues between accepted submissions; a failure or deselection breaks the run.
+    pub fn pause_watch(&mut self) {
+        self.minute_watched_at = None;
+    }
+
     pub fn update_minute_watched(&mut self) {
         if let Some(t) = self.minute_watched_at {
             self.minute_watched += t.elapsed().as_secs_f64() / 60.0;
@@ -162,6 +167,10 @@ pub struct Streamer {
     pub raid_id: Option<String>,
     /// reason -> (counter, amount)
     pub history: BTreeMap<String, (i64, i64)>,
+    /// Bumped on every online/offline change, so slow refreshes can tell they went stale.
+    pub state_rev: u64,
+    /// Bumped on every balance update from PubSub, for the same reason.
+    pub points_rev: u64,
 }
 
 impl Streamer {
@@ -183,6 +192,8 @@ impl Streamer {
             stream,
             raid_id: None,
             history: BTreeMap::new(),
+            state_rev: 0,
+            points_rev: 0,
         }
     }
 
@@ -193,6 +204,7 @@ impl Streamer {
         }
         self.online_at = Some(Instant::now());
         self.is_online = true;
+        self.state_rev += 1;
         self.stream.init_watch_streak();
         true
     }
@@ -203,6 +215,8 @@ impl Streamer {
         }
         self.offline_at = Some(Instant::now());
         self.is_online = false;
+        self.state_rev += 1;
+        self.stream.pause_watch();
         true
     }
 

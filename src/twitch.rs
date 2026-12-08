@@ -161,20 +161,48 @@ impl Twitch {
 
         std::fs::create_dir_all(cookies_dir)?;
         let file = cookies_dir.join(format!("{}.json", tw.login));
-        tw.token = match load_token(&file) {
-            Some(t) => t,
+        match load_token(&file) {
+            Some(t) => {
+                tw.user_id = tw.validate(&t).await.with_context(|| {
+                    format!(
+                        "saved token rejected; delete {} and log in again",
+                        file.display()
+                    )
+                })?;
+                tw.token = t;
+            }
             None => {
                 let t = tw.device_flow().await?;
+                // check the account before saving, so a token for someone else never lands in this file
+                tw.user_id = tw.validate(&t).await?;
                 save_token(&file, &t)?;
                 info!("Saved auth token to {}", file.display());
-                t
+                tw.token = t;
             }
-        };
-        tw.user_id = tw
-            .channel_id(&tw.login.clone())
-            .await
-            .context("cannot resolve own user id; delete the cookies file if the token expired")?;
+        }
         Ok(tw)
+    }
+
+    /// Checks the token with Twitch and that it belongs to the configured login; returns the user id.
+    async fn validate(&self, token: &str) -> Result<String> {
+        let resp = self
+            .http
+            .get("https://id.twitch.tv/oauth2/validate")
+            .header("Authorization", format!("OAuth {token}"))
+            .send()
+            .await?;
+        if resp.status().as_u16() == 401 {
+            bail!("token is invalid or expired");
+        }
+        let v: Value = resp.error_for_status()?.json().await?;
+        let login = v["login"].as_str().unwrap_or_default();
+        if !login.eq_ignore_ascii_case(&self.login) {
+            bail!("the token belongs to '{login}', not '{}'", self.login);
+        }
+        v["user_id"]
+            .as_str()
+            .map(String::from)
+            .ok_or_else(|| anyhow!("no user_id in token validation"))
     }
 
     async fn device_flow(&self) -> Result<String> {
@@ -294,11 +322,19 @@ impl Twitch {
         .await;
         let mut c = self.client_version.lock().unwrap();
         match found {
-            Ok(Some(v)) => c.value = v,
-            Ok(None) => debug!("client version: no build id on home page"),
-            Err(e) => debug!("client version: {e:#}"),
+            Ok(Some(v)) => {
+                c.value = v;
+                c.at = Some(Instant::now());
+            }
+            failed => {
+                match failed {
+                    Ok(_) => debug!("client version: no build id on home page"),
+                    Err(e) => debug!("client version: {e:#}"),
+                }
+                // retry in 5 minutes rather than trusting the old value for another hour
+                c.at = Instant::now().checked_sub(PAGE_CACHE - Duration::from_secs(300));
+            }
         }
-        c.at = Some(Instant::now());
         c.value.clone()
     }
 
@@ -352,14 +388,15 @@ impl Twitch {
         }
     }
 
-    pub async fn channel_id(&self, login: &str) -> Result<String> {
+    /// Ok(None) when the channel does not exist, Err when the request failed.
+    pub async fn channel_id(&self, login: &str) -> Result<Option<String>> {
         let r = self
             .gql(ops::GET_ID_FROM_LOGIN, json!({"login": login}))
             .await;
-        r["data"]["user"]["id"]
-            .as_str()
-            .map(String::from)
-            .ok_or_else(|| anyhow!("streamer {login} does not exist"))
+        if !r["data"].is_object() {
+            bail!("cannot look up {login}");
+        }
+        Ok(r["data"]["user"]["id"].as_str().map(String::from))
     }
 
     pub async fn followers(&self, desc: bool) -> Vec<String> {
