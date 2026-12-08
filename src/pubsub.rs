@@ -73,11 +73,20 @@ pub fn start(m: Arc<Miner>) {
 
 async fn connection(m: Arc<Miner>, n: usize, topics: Vec<Topic>) {
     loop {
-        if let Err(e) = run_once(&m, n, &topics).await {
-            error!("#{n} - WebSocket error: {e:#}");
-        }
-        info!("#{n} - Reconnecting to Twitch PubSub server in ~60 seconds");
-        tokio::time::sleep(Duration::from_secs(60)).await;
+        let wait = match run_once(&m, n, &topics).await {
+            // the server asked us to move: come back quickly so few events are missed
+            Ok(()) => {
+                let secs = rand::rng().random_range(1..=5);
+                info!("#{n} - Twitch asked to reconnect, reconnecting in {secs}s");
+                secs
+            }
+            Err(e) => {
+                error!("#{n} - WebSocket error: {e:#}");
+                info!("#{n} - Reconnecting to Twitch PubSub server in ~60 seconds");
+                60
+            }
+        };
+        tokio::time::sleep(Duration::from_secs(wait)).await;
     }
 }
 
@@ -121,7 +130,7 @@ async fn run_once(m: &Arc<Miner>, n: usize, topics: &[Topic]) -> anyhow::Result<
                 let v: Value = serde_json::from_str(&text)?;
                 match v["type"].as_str() {
                     Some("PONG") => last_pong = Instant::now(),
-                    Some("RECONNECT") => anyhow::bail!("reconnection required"),
+                    Some("RECONNECT") => return Ok(()),
                     Some("RESPONSE") => {
                         let err = v["error"].as_str().unwrap_or_default();
                         if !err.is_empty() {
@@ -419,13 +428,9 @@ fn prediction_user(m: &Arc<Miner>, i: usize, kind: &str, d: &Value) {
         "prediction-result" if p.bet_confirmed => {
             let r = &d["prediction"]["result"];
             let rtype = r["type"].as_str().unwrap_or_default().to_string();
-            let placed = if rtype == "REFUND" {
-                0
-            } else {
-                decision.amount
-            };
             let won = r["points_won"].as_i64().unwrap_or(0);
-            let gained = if rtype == "REFUND" { 0 } else { won - placed };
+            let changes = settle(&rtype, decision.amount, won);
+            let gained = changes[0].1;
             let action = match rtype.as_str() {
                 "LOSE" => "Lost",
                 "REFUND" => "Refunded",
@@ -453,12 +458,8 @@ fn prediction_user(m: &Arc<Miner>, i: usize, kind: &str, d: &Value) {
             }
             {
                 let mut s = m.s(i);
-                s.update_history("PREDICTION", gained, 1);
-                // undo the duplicate the points-earned message already counted
-                match rtype.as_str() {
-                    "REFUND" => s.update_history("REFUND", -placed, -1),
-                    "WIN" => s.update_history("PREDICTION", -won, -1),
-                    _ => {}
+                for (reason, earned, counter) in changes {
+                    s.update_history(reason, earned, counter);
                 }
             }
             record(m, move |a| a.annotation(&login, &rtype, &title));
@@ -484,9 +485,47 @@ fn prediction_user(m: &Arc<Miner>, i: usize, kind: &str, d: &Value) {
     }
 }
 
+/// History changes for a finished bet as (reason, earned, counter); the first is the net result.
+/// The points-earned message already counted the payout (a win under PREDICTION, the returned
+/// stake under REFUND), so that entry is undone.
+fn settle(rtype: &str, placed: i64, won: i64) -> Vec<(&'static str, i64, i64)> {
+    match rtype {
+        "REFUND" => vec![("PREDICTION", 0, 1), ("REFUND", -placed, -1)],
+        "WIN" => vec![("PREDICTION", won - placed, 1), ("PREDICTION", -won, -1)],
+        _ => vec![("PREDICTION", won - placed, 1)],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settle_nets_out_the_payout_message() {
+        let net = |rtype: &str, won: i64, earned_msg: Option<(&'static str, i64)>| {
+            let mut h = std::collections::BTreeMap::<&str, (i64, i64)>::new();
+            if let Some((reason, amount)) = earned_msg {
+                let e = h.entry(reason).or_default();
+                e.0 += 1;
+                e.1 += amount;
+            }
+            for (reason, earned, counter) in settle(rtype, 100, won) {
+                let e = h.entry(reason).or_default();
+                e.0 += counter;
+                e.1 += earned;
+            }
+            h
+        };
+        // won 250 on a 100 stake: +150 once
+        let h = net("WIN", 250, Some(("PREDICTION", 250)));
+        assert_eq!(h["PREDICTION"], (1, 150));
+        let h = net("LOSE", 0, None);
+        assert_eq!(h["PREDICTION"], (1, -100));
+        // the refunded stake leaves no trace
+        let h = net("REFUND", 100, Some(("REFUND", 100)));
+        assert_eq!(h["PREDICTION"], (1, 0));
+        assert_eq!(h["REFUND"], (0, 0));
+    }
 
     #[test]
     fn parse_points_message() {

@@ -1,10 +1,12 @@
-//! Chat presence: joins a channel's IRC chat (over TLS WebSocket) to count as a viewer and report mentions.
+//! Chat presence: one IRC connection (over TLS WebSocket) joins the channels to count as a viewer
+//! and to report mentions.
 
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
-use tokio::task::AbortHandle;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, warn};
 
@@ -12,75 +14,151 @@ use crate::config::Event;
 use crate::notify::Notifier;
 
 const URL: &str = "wss://irc-ws.chat.twitch.tv:443";
+/// Twitch allows 20 joins per 10 seconds per account.
+const JOINS_PER_TICK: usize = 20;
+const JOIN_TICK: Duration = Duration::from_secs(11);
 
-pub fn spawn(
+pub enum Cmd {
+    Join(String),
+    Part(String),
+}
+
+/// Starts the chat task; send it `Cmd`s to join or leave channels.
+pub fn start(
     user: String,
     token: String,
-    channel: String,
     mention: String,
     notify: Arc<Notifier>,
-) -> AbortHandle {
+) -> UnboundedSender<Cmd> {
+    let (tx, mut cmds) = unbounded_channel();
     tokio::spawn(async move {
+        let mention = mention.to_lowercase();
+        let mut channels = BTreeSet::new();
         loop {
-            if let Err(e) = run(&user, &token, &channel, &mention.to_lowercase(), &notify).await {
-                warn!("IRC chat {channel}: {e:#}");
+            // no channel to sit in: wait for one before connecting
+            while channels.is_empty() {
+                match cmds.recv().await {
+                    Some(c) => apply(&mut channels, c),
+                    None => return,
+                }
             }
-            tokio::time::sleep(Duration::from_secs(60)).await;
+            if let Err(e) = run(&user, &token, &mention, &notify, &mut channels, &mut cmds).await {
+                warn!("IRC chat: {e:#}");
+            }
+            if cmds.is_closed() {
+                return;
+            }
+            // keep track of joins and leaves while waiting to reconnect
+            let wait = tokio::time::sleep(Duration::from_secs(60));
+            tokio::pin!(wait);
+            loop {
+                tokio::select! {
+                    _ = &mut wait => break,
+                    c = cmds.recv() => match c {
+                        Some(c) => apply(&mut channels, c),
+                        None => return,
+                    },
+                }
+            }
         }
-    })
-    .abort_handle()
+    });
+    tx
+}
+
+fn apply(channels: &mut BTreeSet<String>, c: Cmd) {
+    match c {
+        Cmd::Join(ch) => channels.insert(ch),
+        Cmd::Part(ch) => channels.remove(&ch),
+    };
 }
 
 async fn run(
     user: &str,
     token: &str,
-    channel: &str,
     mention: &str,
     notify: &Notifier,
+    channels: &mut BTreeSet<String>,
+    cmds: &mut UnboundedReceiver<Cmd>,
 ) -> anyhow::Result<()> {
     let (ws, _) = tokio_tungstenite::connect_async(URL).await?;
     let (mut tx, mut rx) = ws.split();
-    for line in [
-        format!("PASS oauth:{token}"),
-        format!("NICK {user}"),
-        format!("JOIN #{channel}"),
-    ] {
+    for line in [format!("PASS oauth:{token}"), format!("NICK {user}")] {
         tx.send(Message::Text(line.into())).await?;
     }
+    let mut pending: VecDeque<String> = channels.iter().cloned().collect();
+    let mut tick = tokio::time::interval(JOIN_TICK);
+    // a stalled send must not release several join batches back to back
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut last_msg = Instant::now();
     loop {
-        // Twitch PINGs about every 5 minutes; silence means a dead connection
-        let msg = match tokio::time::timeout(Duration::from_secs(6 * 60), rx.next()).await {
-            Err(_) => anyhow::bail!("no message for 6 minutes"),
-            Ok(None) => anyhow::bail!("connection closed"),
-            Ok(Some(msg)) => msg,
-        };
-        let Message::Text(text) = msg? else { continue };
-        for line in text.lines() {
-            if let Some(rest) = line.strip_prefix("PING") {
-                tx.send(Message::Text(format!("PONG{rest}").into())).await?;
-            } else if let Some((nick, msg)) = parse_privmsg(line) {
-                if msg.to_lowercase().contains(mention) {
-                    notify.event(
-                        Event::ChatMention,
-                        &format!("{nick} at #{channel} wrote: {msg}"),
-                    );
+        tokio::select! {
+            _ = tick.tick() => {
+                // Twitch PINGs about every 5 minutes; silence means a dead connection
+                if last_msg.elapsed() > Duration::from_secs(6 * 60) {
+                    anyhow::bail!("no message for 6 minutes");
                 }
-            } else if line.contains("Login authentication failed") {
-                anyhow::bail!("login authentication failed");
-            } else {
-                debug!("irc {channel}: {line}");
+                // one line per channel: 20 long logins in one line would pass IRC's 512 bytes
+                let batch: Vec<String> = pending.drain(..pending.len().min(JOINS_PER_TICK)).collect();
+                if !batch.is_empty() {
+                    for ch in batch {
+                        tx.send(Message::Text(format!("JOIN #{ch}").into())).await?;
+                    }
+                    // count the pause from the end of a batch, in case the sends were slow
+                    tick.reset();
+                }
+            }
+            c = cmds.recv() => match c {
+                None => return Ok(()),
+                Some(Cmd::Join(ch)) => {
+                    if channels.insert(ch.clone()) {
+                        pending.push_back(ch);
+                    }
+                }
+                Some(Cmd::Part(ch)) => {
+                    if channels.remove(&ch) {
+                        match pending.iter().position(|p| *p == ch) {
+                            Some(p) => drop(pending.remove(p)),
+                            None => tx.send(Message::Text(format!("PART #{ch}").into())).await?,
+                        }
+                    }
+                }
+            },
+            msg = rx.next() => {
+                let Some(msg) = msg else { anyhow::bail!("connection closed") };
+                last_msg = Instant::now();
+                let Message::Text(text) = msg? else { continue };
+                for line in text.lines() {
+                    if let Some(rest) = line.strip_prefix("PING") {
+                        tx.send(Message::Text(format!("PONG{rest}").into())).await?;
+                    } else if let Some((nick, channel, msg)) = parse_privmsg(line) {
+                        if msg.to_lowercase().contains(mention) {
+                            notify.event(
+                                Event::ChatMention,
+                                &format!("{nick} at #{channel} wrote: {msg}"),
+                            );
+                        }
+                    } else if line.contains("Login authentication failed") {
+                        anyhow::bail!("login authentication failed");
+                    } else {
+                        debug!("irc: {line}");
+                    }
+                }
             }
         }
     }
 }
 
-/// `:nick!nick@nick.tmi.twitch.tv PRIVMSG #chan :text` -> (nick, text)
-fn parse_privmsg(line: &str) -> Option<(&str, &str)> {
+/// `:nick!nick@nick.tmi.twitch.tv PRIVMSG #chan :text` -> (nick, chan, text)
+fn parse_privmsg(line: &str) -> Option<(&str, &str, &str)> {
     let rest = line.strip_prefix(':')?;
     let (prefix, rest) = rest.split_once(' ')?;
     let rest = rest.strip_prefix("PRIVMSG ")?;
-    let (_, text) = rest.split_once(" :")?;
-    Some((prefix.split('!').next()?, text))
+    let (channel, text) = rest.split_once(" :")?;
+    Some((
+        prefix.split('!').next()?,
+        channel.trim_start_matches('#'),
+        text,
+    ))
 }
 
 #[cfg(test)]
@@ -89,7 +167,7 @@ mod tests {
     fn privmsg() {
         assert_eq!(
             super::parse_privmsg(":bob!bob@bob.tmi.twitch.tv PRIVMSG #chan :hi @me"),
-            Some(("bob", "hi @me"))
+            Some(("bob", "chan", "hi @me"))
         );
         assert_eq!(super::parse_privmsg(":tmi.twitch.tv 001 me :Welcome"), None);
     }

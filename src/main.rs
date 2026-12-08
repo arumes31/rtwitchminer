@@ -144,11 +144,9 @@ async fn main() -> Result<()> {
     let started = Instant::now();
 
     let analytics = if cfg.analytics.enabled {
-        let a = Arc::new(analytics::Analytics::new(
+        Some(Arc::new(analytics::Analytics::new(
             PathBuf::from("analytics").join(&cfg.username),
-        )?);
-        a.start_writer();
-        Some(a)
+        )?))
     } else {
         None
     };
