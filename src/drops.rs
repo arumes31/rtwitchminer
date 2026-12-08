@@ -1,16 +1,14 @@
 //! Drop campaigns, ported from upstream Campaign.py / Drop.py.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde_json::Value;
 
-fn time(v: &Value) -> Option<DateTime<Utc>> {
-    v.as_str()
-        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-        .map(|d| d.with_timezone(&Utc))
+fn time(v: &Value) -> Option<Timestamp> {
+    v.as_str().and_then(|s| s.parse().ok())
 }
 
-fn in_window(start: Option<DateTime<Utc>>, end: Option<DateTime<Utc>>) -> bool {
-    let now = Utc::now();
+fn in_window(start: Option<Timestamp>, end: Option<Timestamp>) -> bool {
+    let now = Timestamp::now();
     matches!((start, end), (Some(s), Some(e)) if s < now && now < e)
 }
 

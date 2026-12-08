@@ -14,8 +14,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use chrono::Utc;
-use chrono_tz::Tz;
+use jiff::Timestamp;
+use jiff::tz::TimeZone;
 use tracing::{error, info};
 use tracing_subscriber::fmt::format::Writer;
 use tracing_subscriber::fmt::time::FormatTime;
@@ -27,16 +27,16 @@ use crate::miner::{Miner, jitter};
 use crate::streamer::Streamer;
 use crate::twitch::Twitch;
 
-struct TzTime(Tz);
+struct TzTime(TimeZone);
 
 impl FormatTime for TzTime {
     fn format_time(&self, w: &mut Writer<'_>) -> std::fmt::Result {
         write!(
             w,
             "{}",
-            Utc::now()
-                .with_timezone(&self.0)
-                .format("%d/%m/%y %H:%M:%S")
+            self.0
+                .to_datetime(Timestamp::now())
+                .strftime("%d/%m/%y %H:%M:%S")
         )
     }
 }
@@ -49,14 +49,12 @@ fn init_logging(
     cfg: &Config,
     logs_dir: &PathBuf,
 ) -> Result<Option<tracing_appender::non_blocking::WorkerGuard>> {
-    let tz: Tz = match &cfg.logger.time_zone {
-        Some(name) => name
-            .parse()
-            .map_err(|e| anyhow::anyhow!("invalid time_zone {name}: {e}"))?,
-        None => Tz::UTC,
+    let tz = match &cfg.logger.time_zone {
+        Some(name) => TimeZone::get(name).with_context(|| format!("invalid time_zone {name}"))?,
+        None => TimeZone::UTC,
     };
     let console = fmt::layer()
-        .with_timer(TzTime(tz))
+        .with_timer(TzTime(tz.clone()))
         .with_target(false)
         .with_filter(filter(&cfg.logger.console_level));
     let (file, guard) = if cfg.logger.save {

@@ -12,7 +12,9 @@ use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
-use chrono::{NaiveDate, Utc};
+use jiff::Timestamp;
+use jiff::civil::Date;
+use jiff::tz::TimeZone;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tracing::{info, warn};
@@ -25,7 +27,7 @@ pub struct Analytics {
 
 fn now_ms() -> i64 {
     // upstream truncates to whole seconds
-    Utc::now().timestamp() * 1000
+    Timestamp::now().as_second() * 1000
 }
 
 /// Loads a streamer file. A corrupt file is moved aside instead of being overwritten, so history is never lost.
@@ -39,7 +41,8 @@ fn load(path: &Path) -> Value {
     match serde_json::from_str::<Value>(&text) {
         Ok(v) if v.is_object() => v,
         _ => {
-            let aside = path.with_extension(format!("json.corrupt-{}", Utc::now().timestamp()));
+            let aside =
+                path.with_extension(format!("json.corrupt-{}", Timestamp::now().as_second()));
             warn!(
                 "{} is not valid JSON, moved to {}",
                 path.display(),
@@ -166,21 +169,31 @@ fn title_case(reason: &str) -> String {
 }
 
 fn day_ms(date: Option<&str>, end_of_day: bool) -> Option<i64> {
-    let d = NaiveDate::parse_from_str(date?, "%Y-%m-%d").ok()?;
+    let d: Date = date?.parse().ok()?;
     let t = if end_of_day {
-        d.and_hms_opt(23, 59, 59)?
+        d.at(23, 59, 59, 0)
     } else {
-        d.and_hms_opt(0, 0, 0)?
+        d.at(0, 0, 0, 0)
     };
-    Some(t.and_utc().timestamp() * 1000)
+    Some(TimeZone::UTC.to_timestamp(t).ok()?.as_millisecond())
 }
 
 /// Filters a streamer file to [start, end]. With no points in range, draws a flat "No Stream" line
 /// at the last balance before the range, like upstream.
 pub fn filter_data(mut data: Value, start: Option<&str>, end: Option<&str>) -> Value {
     let start = day_ms(start, false).unwrap_or(0);
-    let end = day_ms(end, true)
-        .unwrap_or_else(|| day_ms(Some(&Utc::now().format("%Y-%m-%d").to_string()), true).unwrap());
+    let end = day_ms(end, true).unwrap_or_else(|| {
+        day_ms(
+            Some(
+                &TimeZone::UTC
+                    .to_datetime(Timestamp::now())
+                    .date()
+                    .to_string(),
+            ),
+            true,
+        )
+        .unwrap()
+    });
     let all: Vec<Value> = data["series"].as_array().cloned().unwrap_or_default();
     let x = |v: &Value| v["x"].as_i64().unwrap_or(0);
     let y = |v: &Value| v["y"].as_i64().unwrap_or(0);

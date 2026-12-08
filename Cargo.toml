@@ -2,7 +2,7 @@
 name = "rtwitchminer"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.88"
 license = "GPL-3.0-or-later"
 description = "Watches Twitch streams for you and collects channel points, a Rust port of Twitch-Channel-Points-Miner-v2"
 repository = "https://github.com/arumes31/rtwitchminer"
@@ -13,8 +13,7 @@ publish = false
 anyhow = "1"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "query", "json"] }
 base64 = "0.22"
-chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
-chrono-tz = "0.10"
+jiff = { version = "1", features = ["tzdb-bundle-always"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 rand = "0.9"
 regex = "1"
@@ -26,7 +25,7 @@ tokio-tungstenite = { version = "0.27", features = ["rustls-tls-webpki-roots"] }
 toml = "0.9"
 tracing = "0.1"
 tracing-appender = "0.2"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "chrono"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
 [profile.release]
 lto = true

@@ -3,8 +3,8 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Utc};
 use futures_util::{SinkExt, StreamExt};
+use jiff::Timestamp;
 use rand::Rng;
 use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::Message;
@@ -167,10 +167,10 @@ impl PubsubMessage {
 fn server_time(v: &Value) -> String {
     let secs = v["server_time"]
         .as_f64()
-        .unwrap_or_else(|| Utc::now().timestamp_millis() as f64 / 1000.0);
-    DateTime::from_timestamp_millis((secs * 1000.0) as i64)
-        .unwrap_or_else(Utc::now)
-        .to_rfc3339()
+        .unwrap_or_else(|| Timestamp::now().as_millisecond() as f64 / 1000.0);
+    Timestamp::from_millisecond((secs * 1000.0) as i64)
+        .unwrap_or_else(|_| Timestamp::now())
+        .to_string()
 }
 
 pub fn parse(data: &Value) -> Option<PubsubMessage> {
@@ -206,10 +206,8 @@ pub fn parse(data: &Value) -> Option<PubsubMessage> {
     })
 }
 
-fn ts(s: &str) -> DateTime<Utc> {
-    DateTime::parse_from_rfc3339(s)
-        .map(|d| d.with_timezone(&Utc))
-        .unwrap_or_else(|_| Utc::now())
+fn ts(s: &str) -> Timestamp {
+    s.parse().unwrap_or_else(|_| Timestamp::now())
 }
 
 async fn handle(m: &Arc<Miner>, msg: PubsubMessage) {
@@ -332,7 +330,7 @@ fn prediction_channel(m: &Arc<Miner>, i: usize, kind: &str, d: &Value, timestamp
                 )
             };
             let created_at = ts(ev["created_at"].as_str().unwrap_or_default());
-            let elapsed = (ts(timestamp) - created_at).num_milliseconds() as f64 / 1000.0;
+            let elapsed = ts(timestamp).duration_since(created_at).as_secs_f64();
             let start_after = ((window - elapsed) * 100.0).round() / 100.0;
             if !online || start_after <= 0.0 {
                 return;
