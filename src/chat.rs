@@ -99,8 +99,12 @@ async fn run(
                 }
                 // one line per channel: 20 long logins in one line would pass IRC's 512 bytes
                 let batch: Vec<String> = pending.drain(..pending.len().min(JOINS_PER_TICK)).collect();
-                for ch in batch {
-                    tx.send(Message::Text(format!("JOIN #{ch}").into())).await?;
+                if !batch.is_empty() {
+                    for ch in batch {
+                        tx.send(Message::Text(format!("JOIN #{ch}").into())).await?;
+                    }
+                    // count the pause from the end of a batch, in case the sends were slow
+                    tick.reset();
                 }
             }
             c = cmds.recv() => match c {

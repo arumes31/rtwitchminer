@@ -12,8 +12,9 @@ pub struct Notifier {
     discord: Option<DiscordConfig>,
     telegram: Option<TelegramConfig>,
     webhook: Option<WebhookConfig>,
-    /// Discord allows about 5 messages per 2 s per webhook: send one at a time.
-    discord_queue: Arc<tokio::sync::Mutex<()>>,
+    /// Discord allows about 5 messages per 2 s per webhook: send one at a time. Holds the end
+    /// of a cooldown that the last message ran into.
+    discord_queue: Arc<tokio::sync::Mutex<Option<tokio::time::Instant>>>,
 }
 
 fn emoji(e: Event) -> &'static str {
@@ -70,8 +71,11 @@ impl Notifier {
                 }));
             let queue = self.discord_queue.clone();
             tokio::spawn(async move {
-                let _turn = queue.lock().await;
-                send_discord(req).await;
+                let mut cooldown = queue.lock().await;
+                if let Some(until) = cooldown.take() {
+                    tokio::time::sleep_until(until).await;
+                }
+                *cooldown = send_discord(req).await;
             });
         }
         if let Some(t) = self.telegram.as_ref().filter(|t| t.events.contains(&event)) {
@@ -101,29 +105,36 @@ impl Notifier {
     }
 }
 
-/// Sends, and on 429 waits as long as Discord asks before trying again (3 tries).
-async fn send_discord(req: reqwest::RequestBuilder) {
+/// Sends, and on 429 waits as long as Discord asks before trying again (3 tries). Returns the
+/// end of the cooldown if the last try was rate limited, so the next message waits for it.
+async fn send_discord(req: reqwest::RequestBuilder) -> Option<tokio::time::Instant> {
     for try_no in 1..=3 {
-        let Some(attempt) = req.try_clone() else {
-            return;
-        };
+        let attempt = req.try_clone()?;
         match attempt.send().await {
             Ok(r) if r.status() == reqwest::StatusCode::TOO_MANY_REQUESTS => {
-                if try_no < 3 {
-                    tokio::time::sleep(retry_after(r.headers())).await;
+                let wait = retry_after(r.headers());
+                if try_no == 3 {
+                    warn!("Discord notification dropped: still rate limited");
+                    return Some(tokio::time::Instant::now() + wait);
                 }
+                tokio::time::sleep(wait).await;
             }
             Ok(r) if !r.status().is_success() => {
-                return warn!("Discord notification failed: {}", r.status());
+                warn!("Discord notification failed: {}", r.status());
+                return None;
             }
-            Err(e) => return warn!("Discord notification failed: {}", e.without_url()),
-            Ok(_) => return,
+            Err(e) => {
+                warn!("Discord notification failed: {}", e.without_url());
+                return None;
+            }
+            Ok(_) => return None,
         }
     }
-    warn!("Discord notification dropped: still rate limited");
+    None
 }
 
-/// Seconds from the `retry-after` header (may be fractional), capped at 60 s.
+/// Seconds from the `retry-after` header (may be fractional). Capped at an hour, so a broken
+/// header cannot stop Discord messages for good.
 fn retry_after(h: &reqwest::header::HeaderMap) -> Duration {
     let secs = h
         .get(reqwest::header::RETRY_AFTER)
@@ -131,7 +142,7 @@ fn retry_after(h: &reqwest::header::HeaderMap) -> Duration {
         .and_then(|v| v.parse::<f64>().ok())
         .filter(|s| s.is_finite() && *s >= 0.0)
         .unwrap_or(2.0);
-    Duration::from_secs_f64(secs.min(60.0))
+    Duration::from_secs_f64(secs.min(3600.0))
 }
 
 fn spawn(req: reqwest::RequestBuilder, name: &'static str) {
@@ -158,7 +169,9 @@ mod tests {
         assert_eq!(retry_after(&h), Duration::from_secs(2));
         h.insert(RETRY_AFTER, HeaderValue::from_static("0.75"));
         assert_eq!(retry_after(&h), Duration::from_millis(750));
-        h.insert(RETRY_AFTER, HeaderValue::from_static("9999"));
-        assert_eq!(retry_after(&h), Duration::from_secs(60));
+        h.insert(RETRY_AFTER, HeaderValue::from_static("180"));
+        assert_eq!(retry_after(&h), Duration::from_secs(180));
+        h.insert(RETRY_AFTER, HeaderValue::from_static("1e9"));
+        assert_eq!(retry_after(&h), Duration::from_secs(3600));
     }
 }
