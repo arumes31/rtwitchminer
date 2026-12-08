@@ -209,10 +209,10 @@ fn ts(s: &str) -> Timestamp {
     s.parse().unwrap_or_else(|_| Timestamp::now())
 }
 
-/// Writes analytics off the async threads: each write rewrites the streamer's whole file.
-fn record(m: &Miner, f: impl FnOnce(&crate::analytics::Analytics) + Send + 'static) {
-    if let Some(a) = m.analytics.clone() {
-        tokio::task::spawn_blocking(move || f(&a));
+/// Records analytics; the file writes happen in order on the analytics writer thread.
+fn record(m: &Miner, f: impl FnOnce(&crate::analytics::Analytics)) {
+    if let Some(a) = &m.analytics {
+        f(a);
     }
 }
 
@@ -374,6 +374,7 @@ fn prediction_channel(m: &Arc<Miner>, i: usize, kind: &str, d: &Value, timestamp
                     status,
                     bet: Bet::new(&ev["outcomes"], settings),
                     bet_confirmed: false,
+                    bet_submitted: false,
                 },
             );
             let m = m.clone();
@@ -386,7 +387,7 @@ fn prediction_channel(m: &Arc<Miner>, i: usize, kind: &str, d: &Value, timestamp
             let mut preds = m.predictions.lock().unwrap();
             if let Some(p) = preds.get_mut(&event_id) {
                 // a finished event without our bet gets no result message: forget it here
-                if matches!(status.as_str(), "RESOLVED" | "CANCELED") && !p.bet_confirmed {
+                if matches!(status.as_str(), "RESOLVED" | "CANCELED") && !p.bet_submitted {
                     preds.remove(&event_id);
                     return;
                 }

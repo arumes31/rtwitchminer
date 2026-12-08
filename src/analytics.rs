@@ -3,7 +3,8 @@
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
 
 use anyhow::Result;
@@ -22,6 +23,8 @@ use tracing::{info, warn};
 pub struct Analytics {
     dir: PathBuf,
     write_lock: Mutex<()>,
+    /// Set by `start_writer`: writes then go, in call order, to one background thread.
+    writer: OnceLock<Sender<(String, &'static str, Value)>>,
     summary_cache: Mutex<HashMap<String, (SystemTime, u64, i64, i64)>>,
 }
 
@@ -63,8 +66,31 @@ impl Analytics {
         Ok(Self {
             dir,
             write_lock: Mutex::new(()),
+            writer: OnceLock::new(),
             summary_cache: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Moves file writes off the async threads. A single thread keeps them in order; the
+    /// timestamps are taken when an event is recorded, not when it is written.
+    pub fn start_writer(self: &Arc<Self>) {
+        let (tx, rx) = std::sync::mpsc::channel::<(String, &'static str, Value)>();
+        let a = self.clone();
+        std::thread::spawn(move || {
+            for (streamer, key, item) in rx {
+                a.append(&streamer, key, item);
+            }
+        });
+        let _ = self.writer.set(tx);
+    }
+
+    fn record(&self, streamer: &str, key: &'static str, item: Value) {
+        match self.writer.get() {
+            Some(tx) => {
+                let _ = tx.send((streamer.to_string(), key, item));
+            }
+            None => self.append(streamer, key, item),
+        }
     }
 
     fn append(&self, streamer: &str, key: &str, item: Value) {
@@ -87,7 +113,7 @@ impl Analytics {
 
     /// Records the balance; `reason` like `WATCH_STREAK` becomes `Watch Streak`.
     pub fn series(&self, streamer: &str, points: i64, reason: &str) {
-        self.append(
+        self.record(
             streamer,
             "series",
             json!({"x": now_ms(), "y": points, "z": title_case(reason)}),
@@ -102,7 +128,7 @@ impl Analytics {
             "LOSE" => "#ff4545",
             _ => return,
         };
-        self.append(
+        self.record(
             streamer,
             "annotations",
             json!({"borderColor": color, "label": {"style": {"color": "#000", "background": color}, "text": text}, "x": now_ms()}),

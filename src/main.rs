@@ -144,9 +144,11 @@ async fn main() -> Result<()> {
     let started = Instant::now();
 
     let analytics = if cfg.analytics.enabled {
-        Some(Arc::new(analytics::Analytics::new(
+        let a = Arc::new(analytics::Analytics::new(
             PathBuf::from("analytics").join(&cfg.username),
-        )?))
+        )?);
+        a.start_writer();
+        Some(a)
     } else {
         None
     };
@@ -226,9 +228,6 @@ async fn main() -> Result<()> {
         jitter(0.3, 0.7).await;
         m.load_channel_points_context(i).await;
         m.check_streamer_online(i).await;
-        let mut s = m.s(i);
-        s.start_points = s.channel_points;
-        drop(s);
         m.toggle_chat(i);
     }
     info!("All {} streamers loaded", m.streamers.len());

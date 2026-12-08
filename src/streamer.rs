@@ -160,7 +160,8 @@ pub struct Streamer {
     pub online_at: Option<Instant>,
     pub offline_at: Option<Instant>,
     pub channel_points: i64,
-    pub start_points: i64,
+    /// The balance from the first context load, for the shutdown report.
+    pub start_points: Option<i64>,
     pub community_goals: HashMap<String, CommunityGoal>,
     pub multipliers: Vec<f64>,
     pub stream: Stream,
@@ -186,7 +187,7 @@ impl Streamer {
             online_at: None,
             offline_at: None,
             channel_points: 0,
-            start_points: 0,
+            start_points: None,
             community_goals: HashMap::new(),
             multipliers: Vec::new(),
             stream,
@@ -210,12 +211,13 @@ impl Streamer {
     }
 
     pub fn set_offline(&mut self) -> bool {
+        // even when already offline: a stream-down must invalidate refreshes still in flight
+        self.state_rev += 1;
         if !self.is_online {
             return false;
         }
         self.offline_at = Some(Instant::now());
         self.is_online = false;
-        self.state_rev += 1;
         self.stream.pause_watch();
         true
     }
@@ -300,5 +302,8 @@ mod tests {
         // a refresh that captured `rev` must now see it is stale
         assert_ne!(s.state_rev, rev);
         assert!(s.stream.minute_watched_at.is_none());
+        // an authoritative stream-down still invalidates refreshes when already offline
+        assert!(!s.set_offline());
+        assert_eq!(s.state_rev, rev + 3);
     }
 }

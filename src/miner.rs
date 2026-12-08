@@ -24,6 +24,8 @@ pub struct Prediction {
     pub status: String,
     pub bet: Bet,
     pub bet_confirmed: bool,
+    /// Set before the bet request goes out, so a fast resolution does not forget the bet.
+    pub bet_submitted: bool,
 }
 
 pub struct Miner {
@@ -285,6 +287,7 @@ impl Miner {
             if s.points_rev == points_rev {
                 s.channel_points = balance;
             }
+            s.start_points.get_or_insert(balance);
             s.multipliers = cp["activeMultipliers"]
                 .as_array()
                 .map(|a| a.iter().filter_map(|m| m["factor"].as_f64()).collect())
@@ -415,7 +418,9 @@ impl Miner {
             let err = &result["error"];
             if result.is_object() && err.is_null() && r["errors"].is_null() {
                 info!("Contributed {amount} channel points to community goal '{title}'");
-                self.s(i).channel_points -= amount;
+                let mut s = self.s(i);
+                s.channel_points -= amount;
+                s.points_rev += 1;
             } else {
                 error!(
                     "Unable to contribute channel points to community goal '{title}', reason '{err}'"
@@ -508,6 +513,9 @@ impl Miner {
             Event::BetGeneral,
             &format!("Place {} channel points on: {outcome}", millify(d.amount)),
         );
+        if let Some(p) = self.predictions.lock().unwrap().get_mut(&event_id) {
+            p.bet_submitted = true;
+        }
         let r = self
             .tw
             .gql(
@@ -776,7 +784,7 @@ impl Miner {
             }
             info!(
                 "{s}, Total Points Gained: {}",
-                millify(s.channel_points - s.start_points)
+                millify(s.channel_points - s.start_points.unwrap_or(s.channel_points))
             );
             for h in s.print_history().split("; ") {
                 info!("    {h}");
