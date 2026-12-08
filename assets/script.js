@@ -1,389 +1,401 @@
-// https://apexcharts.com/javascript-chart-demos/line-charts/zoomable-timeseries/
-var options = {
-    series: [],
-    chart: {
-        type: 'area',
-        stacked: false,
-        height: 490,
-        zoom: {
-            type: 'x',
-            enabled: true,
-            autoScaleYaxis: true
-        },
-        // background: '#2B2D3E',
-        foreColor: '#fff'
-    },
-    dataLabels: {
-        enabled: false
-    },
-    stroke: {
-        curve: 'smooth',
-    },
-    markers: {
-        size: 0,
-    },
-    title: {
-        text: 'Channel points (dates are displayed in UTC)',
-        align: 'left'
-    },
-    colors: ["#f9826c"],
-    fill: {
-        type: 'gradient',
-        gradient: {
-            shadeIntensity: 1,
-            inverseColors: false,
-            opacityFrom: 0.5,
-            opacityTo: 0,
-            stops: [0, 90, 100]
-        },
-    },
-    yaxis: {
-        title: {
-            text: 'Channel points'
-        },
-    },
-    xaxis: {
-        type: 'datetime',
-        labels: {
-            datetimeUTC: false
-        }
-    },
-    tooltip: {
-        theme: 'dark',
-        shared: false,
-        x: {
-            show: true,
-            format: 'HH:mm:ss dd MMM',
-        },
-        custom: ({
-            series,
-            seriesIndex,
-            dataPointIndex,
-            w
-        }) => {
-            return (`<div class="apexcharts-active">
-                <div class="apexcharts-tooltip-title">${w.globals.seriesNames[seriesIndex]}</div>
-                <div class="apexcharts-tooltip-series-group apexcharts-active" style="order: 1; display: flex; padding-bottom: 0px !important;">
-                    <div class="apexcharts-tooltip-text">
-                        <div class="apexcharts-tooltip-y-group">
-                            <span class="apexcharts-tooltip-text-label"><b>Points</b>: ${series[seriesIndex][dataPointIndex]}</span><br>
-                            <span class="apexcharts-tooltip-text-label"><b>Reason</b>: ${w.globals.seriesZ[seriesIndex][dataPointIndex] ? w.globals.seriesZ[seriesIndex][dataPointIndex] : ''}</span>
-                        </div>
-                    </div>
-                </div>
-                </div>`)
-        }
-    },
-    noData: {
-        text: 'Loading...'
-    }
+"use strict";
+
+const $ = (id) => document.getElementById(id);
+const store = {
+    get: (k, d) => localStorage.getItem(k) ?? d,
+    set: (k, v) => localStorage.setItem(k, v),
 };
 
-var chart = new ApexCharts(document.querySelector("#chart"), options);
-var currentStreamer = null;
-var annotations = [];
+const fmt = new Intl.NumberFormat();
+const compact = new Intl.NumberFormat(undefined, { notation: "compact", maximumFractionDigits: 1 });
+const DAY = 86400000;
+const REFRESH_MS = refresh > 0 ? refresh : 300000;
 
-var streamersList = [];
-var sortBy = "Name ascending";
-var sortField = 'name';
+const state = {
+    streamers: [],
+    current: store.get("selectedStreamer", null),
+    sort: store.get("sort", "last_activity:desc"),
+    days: parseInt(store.get("rangeDays", String(daysAgo))),
+    annotations: store.get("annotations", "true") === "true",
+    data: null,
+    dataTimer: null,
+    loaded: false,
+    seq: 0, // bumped per load; an older response is dropped
+};
 
-var startDate = new Date();
-startDate.setDate(startDate.getDate() - daysAgo);
-var endDate = new Date();
+function cssVar(name) {
+    return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+}
 
-$(document).ready(function () {
-    // Variable to keep track of whether log checkbox is checked
-    var isLogCheckboxChecked = $('#log').prop('checked');
+function isoDate(d) {
+    const p = (n) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
 
-    // Variable to keep track of whether auto-update log is active
-    var autoUpdateLog = true;
+function ago(ms) {
+    if (!ms) return "never";
+    const s = Math.max(0, (Date.now() - ms) / 1000);
+    if (s < 60) return "just now";
+    if (s < 3600) return `${Math.floor(s / 60)}m ago`;
+    if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
+    if (s < 86400 * 30) return `${Math.floor(s / 86400)}d ago`;
+    return new Date(ms).toLocaleDateString();
+}
 
-    // Variable to keep track of the last received log index
-    var lastReceivedLogIndex = 0;
+const displayName = (file) => file.replace(/\.json$/, "");
 
-    $('#auto-update-log').click(() => {
-        autoUpdateLog = !autoUpdateLog;
-        $('#auto-update-log').text(autoUpdateLog ? '⏸️' : '▶️');
+// ---------- chart ----------
 
-        if (autoUpdateLog) {
-            getLog();
-        }
-    });
-
-    // Function to get the full log content
-    function getLog() {
-        if (isLogCheckboxChecked) {
-            $.get(`log?lastIndex=${lastReceivedLogIndex}`, function (data, status, xhr) {
-                // Process and display the new log entries received
-                $("#log-content").append(document.createTextNode(data));
-                // Scroll to the bottom of the log content
-                $("#log-content").scrollTop($("#log-content")[0].scrollHeight);
-
-                // The server returns the next byte offset
-                lastReceivedLogIndex = parseInt(xhr.getResponseHeader("X-Log-Offset")) || 0;
-
-                if (autoUpdateLog) {
-                    // Call getLog() again after a certain interval (e.g., 1 second)
-                    setTimeout(getLog, 1000);
-                }
-            });
-        }
-    }
-
-    // Retrieve the saved header visibility preference from localStorage
-    var headerVisibility = localStorage.getItem('headerVisibility');
-
-    // Set the initial header visibility based on the saved preference or default to 'visible'
-    if (headerVisibility === 'hidden') {
-        $('#toggle-header').prop('checked', false);
-        $('#header').hide();
-    } else {
-        $('#toggle-header').prop('checked', true);
-        $('#header').show();
-    }
-
-    // Handle the toggle header change event
-    $('#toggle-header').change(function () {
-        if (this.checked) {
-            $('#header').show();
-            // Save the header visibility preference as 'visible' in localStorage
-            localStorage.setItem('headerVisibility', 'visible');
-        } else {
-            $('#header').hide();
-            // Save the header visibility preference as 'hidden' in localStorage
-            localStorage.setItem('headerVisibility', 'hidden');
-        }
-    });
-
-    chart.render();
-
-    if (!localStorage.getItem("annotations")) localStorage.setItem("annotations", true);
-    if (!localStorage.getItem("dark-mode")) localStorage.setItem("dark-mode", true);
-    if (!localStorage.getItem("sort-by")) localStorage.setItem("sort-by", "Name ascending");
-
-    // Restore settings from localStorage on page load
-    $('#annotations').prop("checked", localStorage.getItem("annotations") === "true");
-    $('#dark-mode').prop("checked", localStorage.getItem("dark-mode") === "true");
-
-    // Handle the annotation toggle click event
-    $('#annotations').click(() => {
-        var isChecked = $('#annotations').prop("checked");
-        localStorage.setItem("annotations", isChecked);
-        updateAnnotations();
-    });
-
-    // Handle the dark mode toggle click event
-    $('#dark-mode').click(() => {
-        var isChecked = $('#dark-mode').prop("checked");
-        localStorage.setItem("dark-mode", isChecked);
-        toggleDarkMode();
-    });
-
-    $('#startDate').val(formatDate(startDate));
-    $('#endDate').val(formatDate(endDate));
-
-    sortBy = localStorage.getItem("sort-by");
-    if (sortBy.includes("Points")) sortField = 'points';
-    else if (sortBy.includes("Last activity")) sortField = 'last_activity';
-    else sortField = 'name';
-    $('#sorting-by').text(sortBy);
-    getStreamers();
-
-    updateAnnotations();
-    toggleDarkMode();
-
-    // Retrieve log checkbox state from localStorage and update UI accordingly
-    var logCheckboxState = localStorage.getItem('logCheckboxState');
-    $('#log').prop('checked', logCheckboxState === 'true');
-    if (logCheckboxState === 'true') {
-        isLogCheckboxChecked = true;
-        $('#auto-update-log').show();
-        $('#log-box').show();
-        // Start continuously updating the log content
-        getLog();
-    }
-
-    // Handle the log checkbox change event
-    $('#log').change(function () {
-        isLogCheckboxChecked = $(this).prop('checked');
-        localStorage.setItem('logCheckboxState', isLogCheckboxChecked);
-
-        if (isLogCheckboxChecked) {
-            $('#log-box').show();
-            $('#auto-update-log').show();
-            getLog();
-            $('html, body').scrollTop($(document).height());
-        } else {
-            $('#log-box').hide();
-            $('#auto-update-log').hide();
-            // Clear log content when checkbox is unchecked
-            // $("#log-content").text('');
-        }
-    });
+const chart = new ApexCharts($("chart"), {
+    series: [],
+    chart: {
+        type: "area",
+        height: 380,
+        background: "transparent",
+        fontFamily: "inherit",
+        zoom: { type: "x", enabled: true, autoScaleYaxis: true },
+        toolbar: { tools: { download: false, pan: false }, autoSelected: "zoom" },
+        animations: { enabled: false },
+    },
+    dataLabels: { enabled: false },
+    stroke: { curve: "straight", width: 2 },
+    markers: { size: 0, hover: { size: 4 } },
+    fill: { type: "gradient", gradient: { opacityFrom: 0.35, opacityTo: 0, stops: [0, 95] } },
+    grid: { strokeDashArray: 4, padding: { left: 8, right: 8 } },
+    xaxis: { type: "datetime", labels: { datetimeUTC: false }, tooltip: { enabled: false } },
+    yaxis: { labels: { formatter: (v) => compact.format(v) } },
+    tooltip: {
+        shared: false,
+        custom: ({ seriesIndex, dataPointIndex, w }) => {
+            const p = w.config.series[seriesIndex].data[dataPointIndex];
+            const when = new Date(p.x).toLocaleString();
+            return `<div class="apexcharts-tooltip-title">${when}</div>
+                <div style="padding:6px 10px"><b>${fmt.format(p.y)}</b> points<br>
+                <span style="opacity:.75">${p.z || ""}</span></div>`;
+        },
+    },
+    noData: { text: "Loading…" },
 });
 
-function formatDate(date) {
-    var d = new Date(date),
-        month = '' + (d.getMonth() + 1),
-        day = '' + d.getDate(),
-        year = d.getFullYear();
-
-    if (month.length < 2) month = '0' + month;
-    if (day.length < 2) day = '0' + day;
-
-    return [year, month, day].join('-');
+function themeChart() {
+    const dark = document.documentElement.dataset.theme === "dark";
+    chart.updateOptions({
+        theme: { mode: dark ? "dark" : "light" },
+        colors: [cssVar("--accent")],
+        chart: { foreColor: cssVar("--muted") },
+        grid: { borderColor: cssVar("--border") },
+        tooltip: { theme: dark ? "dark" : "light" },
+    }, false, false);
 }
 
-function changeStreamer(streamer, index) {
-    $("li").removeClass("is-active")
-    $("li").eq(index - 1).addClass('is-active');
-    currentStreamer = streamer;
-
-    // Update the chart title with the current streamer's name
-    options.title.text = `${streamer.replace(".json", "")}'s channel points (dates are displayed in UTC)`;
-    chart.updateOptions(options);
-
-    // Save the selected streamer in localStorage
-    localStorage.setItem("selectedStreamer", currentStreamer);
-
-    getStreamerData(streamer);
+function drawAnnotations() {
+    const list = state.annotations && state.data ? state.data.annotations || [] : [];
+    chart.updateOptions({ annotations: { xaxis: list } }, false, false);
 }
 
-function getStreamerData(streamer) {
-    if (currentStreamer == streamer) {
-        $.getJSON(`./json/${streamer}`, {
-            startDate: formatDate(startDate),
-            endDate: formatDate(endDate)
-        }, function (response) {
-            chart.updateSeries([{
-                name: streamer.replace(".json", ""),
-                data: response["series"]
-            }], true)
-            clearAnnotations();
-            annotations = response["annotations"];
-            updateAnnotations();
-            setTimeout(function () {
-                getStreamerData(streamer);
-            }, 300000); // 5 minutes
-        });
+// ---------- streamers ----------
+
+function sortedFiltered() {
+    const [field, dir] = state.sort.split(":");
+    const q = $("filter").value.trim().toLowerCase();
+    return state.streamers
+        .filter((s) => !q || s.name.toLowerCase().includes(q))
+        .sort((a, b) => (a[field] > b[field] ? 1 : a[field] < b[field] ? -1 : 0) * (dir === "asc" ? 1 : -1));
+}
+
+function renderList() {
+    const ul = $("streamers");
+    ul.replaceChildren();
+    const list = sortedFiltered();
+    if (!list.length) {
+        const li = document.createElement("li");
+        li.className = "empty";
+        li.textContent = state.streamers.length ? "No channel matches." : "No analytics yet.";
+        ul.append(li);
+        return;
+    }
+    const showPoints = state.sort.startsWith("points") || state.sort.startsWith("name");
+    for (const s of list) {
+        const li = document.createElement("li");
+        li.setAttribute("role", "option");
+        li.setAttribute("aria-selected", String(s.name === state.current));
+        li.title = `${fmt.format(s.points)} points · last activity ${ago(s.last_activity)}`;
+        const dot = document.createElement("span");
+        dot.className = "dot" + (Date.now() - s.last_activity < DAY ? " recent" : "");
+        const name = document.createElement("span");
+        name.className = "name";
+        name.textContent = displayName(s.name);
+        const meta = document.createElement("span");
+        meta.className = "meta";
+        meta.textContent = showPoints ? compact.format(s.points) : ago(s.last_activity);
+        li.append(dot, name, meta);
+        li.addEventListener("click", () => select(s.name));
+        ul.append(li);
     }
 }
 
-function getAllStreamersData() {
-    $.getJSON(`./json_all`, function (response) {
-        for (var i in response) {
-            chart.appendSeries({
-                name: response[i]["name"].replace(".json", ""),
-                data: response[i]["data"]["series"]
-            }, true)
+function renderTotals() {
+    const total = state.streamers.reduce((n, s) => n + (s.points || 0), 0);
+    const active = state.streamers.filter((s) => Date.now() - s.last_activity < DAY).length;
+    $("total-points").textContent = compact.format(total);
+    $("total-points").title = fmt.format(total);
+    $("active-count").textContent = `${active} / ${state.streamers.length}`;
+}
+
+async function loadStreamers() {
+    try {
+        const res = await fetch("streamers");
+        state.streamers = await res.json();
+    } catch {
+        return;
+    }
+    const before = state.current;
+    if (!state.streamers.some((s) => s.name === state.current)) {
+        state.current = sortedFiltered()[0]?.name ?? null;
+    }
+    renderTotals();
+    renderList();
+    if (state.current !== before) loadData(); // a channel appeared or the stored one is gone
+}
+
+function select(name) {
+    state.current = name;
+    store.set("selectedStreamer", name);
+    $("sidebar").classList.remove("open");
+    renderList();
+    loadData();
+}
+
+// ---------- range ----------
+
+// the inputs already hold local YYYY-MM-DD strings; send them as they are
+function range() {
+    return { start: $("start").value, end: $("end").value || isoDate(new Date()) };
+}
+
+function applyPreset(days) {
+    state.days = days;
+    store.set("rangeDays", String(days));
+    const end = new Date();
+    $("end").value = isoDate(end);
+    $("start").value = days > 0 ? isoDate(new Date(end - days * DAY)) : "";
+    markPreset();
+    loadData();
+}
+
+function markPreset() {
+    for (const b of $("presets").querySelectorAll("button")) {
+        b.setAttribute("aria-pressed", String(parseInt(b.dataset.days) === state.days));
+    }
+}
+
+// ---------- data ----------
+
+async function loadData() {
+    clearTimeout(state.dataTimer);
+    state.loaded = true;
+    const seq = ++state.seq;
+    const name = state.current;
+    if (!name) {
+        $("title").textContent = "No channels yet";
+        $("subtitle").textContent = "Points appear here once the miner records them.";
+        chart.updateSeries([]);
+        return;
+    }
+    $("title").textContent = displayName(name);
+    const { start, end } = range();
+    // local day bounds, so "today" ends at the user's midnight, not UTC's
+    const q = new URLSearchParams({ to: new Date(`${end}T23:59:59.999`).getTime() });
+    if (start) q.set("from", new Date(`${start}T00:00:00`).getTime());
+    try {
+        const res = await fetch(`json/${encodeURIComponent(name)}?${q}`);
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+        if (seq !== state.seq) return; // a newer load started meanwhile
+        state.data = data;
+        render(data);
+    } catch (e) {
+        if (seq !== state.seq) return;
+        $("subtitle").textContent = `Could not load data: ${e.message || e}`;
+    }
+    state.dataTimer = setTimeout(loadData, REFRESH_MS);
+}
+
+function render(data) {
+    const series = data.series || [];
+    chart.updateSeries([{ name: displayName(state.current), data: series }]);
+    drawAnnotations();
+
+    const info = state.streamers.find((s) => s.name === state.current);
+    const real = series.filter((p) => p.z !== "No Stream");
+    const last = real[real.length - 1];
+    // the balance at the end of the range: includes the flat "No Stream" fallback of quiet ranges
+    const end = series[series.length - 1];
+    const balance = end ? end.y : info?.points;
+    $("stat-balance").textContent = balance != null ? fmt.format(balance) : "–";
+
+    // start from the balance before the range, so the first event in it counts too
+    const opening = data.previous ?? real[0]?.y;
+    const change = last ? last.y - opening : 0;
+    const el = $("stat-change");
+    el.textContent = real.length ? (change > 0 ? "+" : "") + fmt.format(change) : "–";
+    el.className = change > 0 ? "up" : change < 0 ? "down" : "";
+
+    const reasons = new Map();
+    let earned = 0;
+    for (let i = 0; i < real.length; i++) {
+        const prev = i === 0 ? opening : real[i - 1].y;
+        const d = real[i].y - prev;
+        if (d <= 0) continue;
+        earned += d;
+        const r = real[i].z || "Other";
+        reasons.set(r, (reasons.get(r) || 0) + d);
+    }
+    $("stat-earned").textContent = real.length ? "+" + fmt.format(earned) : "–";
+    $("stat-last").textContent = ago(info?.last_activity);
+    $("subtitle").textContent = real.length
+        ? `${real.length} data points · ${(data.annotations || []).length} events`
+        : "No activity in this range";
+    renderReasons(reasons, earned);
+}
+
+function renderReasons(reasons, earned) {
+    const ul = $("reasons");
+    ul.replaceChildren();
+    if (!earned) {
+        const li = document.createElement("li");
+        li.className = "none";
+        li.textContent = "Nothing earned in this range.";
+        ul.append(li);
+        return;
+    }
+    for (const [reason, amount] of [...reasons].sort((a, b) => b[1] - a[1])) {
+        const li = document.createElement("li");
+        const name = document.createElement("span");
+        name.textContent = reason;
+        const value = document.createElement("span");
+        value.className = "amount";
+        value.textContent = `+${fmt.format(amount)} · ${Math.round((100 * amount) / earned)}%`;
+        const bar = document.createElement("div");
+        bar.className = "bar";
+        const fill = document.createElement("span");
+        fill.style.width = `${(100 * amount) / earned}%`;
+        bar.append(fill);
+        li.append(name, value, bar);
+        ul.append(li);
+    }
+}
+
+// ---------- log ----------
+
+const log = { open: false, paused: false, offset: 0, timer: null, partial: "", seq: 0, MAX_LINES: 1500 };
+
+function lineClass(line) {
+    if (/\bERROR\b/.test(line)) return "error";
+    if (/\bWARN\b/.test(line)) return "warn";
+    if (/ \+\d+ → /.test(line)) return "gain";
+    return "";
+}
+
+async function pollLog() {
+    clearTimeout(log.timer);
+    const seq = ++log.seq; // a poll still in flight from before a pause/hide gets dropped
+    if (!log.open || log.paused) return;
+    try {
+        const res = await fetch(`log?lastIndex=${log.offset}`);
+        const text = await res.text();
+        if (seq !== log.seq) return;
+        if (res.ok) {
+            log.offset = parseInt(res.headers.get("X-Log-Offset")) || 0;
+            appendLog(text);
+        } else if (!$("log").childElementCount) {
+            appendLog("No log file yet. Set save = true under [logger] to write one.\n");
         }
+    } catch { /* retry on the next tick */ }
+    if (seq === log.seq) log.timer = setTimeout(pollLog, 2000);
+}
+
+function appendLog(text) {
+    if (!text) return;
+    const box = $("log");
+    const frag = document.createDocumentFragment();
+    // a response can end mid-line: keep the fragment for the next one
+    const lines = (log.partial + text).split("\n");
+    log.partial = lines.pop();
+    for (const line of lines) {
+        if (!line) continue;
+        const div = document.createElement("div");
+        div.textContent = line;
+        div.className = lineClass(line);
+        frag.append(div);
+    }
+    box.append(frag);
+    while (box.childElementCount > log.MAX_LINES) box.firstElementChild.remove();
+    if ($("log-follow").checked) box.scrollTop = box.scrollHeight;
+}
+
+function setLogOpen(open) {
+    log.open = open;
+    store.set("logOpen", String(open));
+    $("log").hidden = !open;
+    $("log-pause").hidden = !open;
+    $("log-toggle").textContent = open ? "Hide" : "Show";
+    $("log-toggle").setAttribute("aria-expanded", String(open));
+    if (open) pollLog();
+}
+
+function setLogPaused(paused) {
+    log.paused = paused;
+    const b = $("log-pause");
+    const label = paused ? "Resume log updates" : "Pause log updates";
+    b.title = label;
+    b.setAttribute("aria-label", label);
+    b.querySelector("svg").innerHTML = paused ? '<path d="M7 5l12 7-12 7z"/>' : '<path d="M9 5v14M15 5v14"/>';
+    if (!paused) pollLog();
+}
+
+// ---------- wiring ----------
+
+function setTheme(theme) {
+    document.documentElement.dataset.theme = theme;
+    store.set("theme", theme);
+    themeChart();
+}
+
+$("theme").addEventListener("click", () =>
+    setTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark"));
+$("menu").addEventListener("click", () => $("sidebar").classList.toggle("open"));
+$("filter").addEventListener("input", renderList);
+$("sort").value = state.sort;
+$("sort").addEventListener("change", (e) => {
+    state.sort = e.target.value;
+    store.set("sort", state.sort);
+    renderList();
+});
+$("presets").addEventListener("click", (e) => {
+    if (e.target.dataset.days != null) applyPreset(parseInt(e.target.dataset.days));
+});
+for (const id of ["start", "end"]) {
+    $(id).addEventListener("change", () => {
+        state.days = -1; // custom range
+        markPreset();
+        loadData();
     });
 }
-
-function getStreamers() {
-    $.getJSON('streamers', function (response) {
-        streamersList = response;
-        sortStreamers();
-
-        // Restore the selected streamer from localStorage on page load
-        var selectedStreamer = localStorage.getItem("selectedStreamer");
-
-        if (selectedStreamer) {
-            currentStreamer = selectedStreamer;
-        } else {
-            // If no selected streamer is found, default to the first streamer in the list
-            currentStreamer = streamersList.length > 0 ? streamersList[0].name : null;
-        }
-
-        // Ensure the selected streamer is still active and scrolled into view
-        renderStreamers();
-    });
-}
-
-function renderStreamers() {
-    $("#streamers-list").empty();
-    var promised = new Promise((resolve, reject) => {
-        streamersList.forEach((streamer, index, array) => {
-            displayname = streamer.name.replace(".json", "");
-            if (sortField == 'points') displayname = "<font size='-2'>" + streamer['points'] + "</font>&nbsp;" + displayname;
-            else if (sortField == 'last_activity') displayname = "<font size='-2'>" + formatDate(streamer['last_activity']) + "</font>&nbsp;" + displayname;
-            var isActive = currentStreamer === streamer.name;
-            if (!isActive && localStorage.getItem("selectedStreamer") === null && index === 0) {
-                isActive = true;
-                currentStreamer = streamer.name;
-            }
-            var activeClass = isActive ? 'is-active' : '';
-            var listItem = `<li id="streamer-${streamer.name}" class="${activeClass}"><a onClick="changeStreamer('${streamer.name}', ${index + 1}); return false;">${displayname}</a></li>`;
-            $("#streamers-list").append(listItem);
-            if (isActive) {
-                // Scroll the selected streamer into view
-                document.getElementById(`streamer-${streamer.name}`).scrollIntoView({
-                    behavior: 'smooth',
-                    block: 'center'
-                });
-            }
-            if (index === array.length - 1) resolve();
-        });
-    });
-    promised.then(() => {
-        changeStreamer(currentStreamer, streamersList.findIndex(streamer => streamer.name === currentStreamer) + 1);
-    });
-}
-
-function sortStreamers() {
-    streamersList = streamersList.sort((a, b) => {
-        return (a[sortField] > b[sortField] ? 1 : -1) * (sortBy.includes("ascending") ? 1 : -1);
-    });
-}
-
-function changeSortBy(option) {
-    sortBy = option.innerText.trim();
-    if (sortBy.includes("Points")) sortField = 'points'
-    else if (sortBy.includes("Last activity")) sortField = 'last_activity'
-    else sortField = 'name';
-    sortStreamers();
-    renderStreamers();
-    $('#sorting-by').text(sortBy);
-    localStorage.setItem("sort-by", sortBy);
-}
-
-function updateAnnotations() {
-    if ($('#annotations').prop("checked") === true) {
-        clearAnnotations()
-        if (annotations && annotations.length > 0)
-            annotations.forEach((annotation, index) => {
-                annotations[index]['id'] = `id-${index}`
-                chart.addXaxisAnnotation(annotation, true)
-            })
-    } else clearAnnotations()
-}
-
-function clearAnnotations() {
-    if (annotations && annotations.length > 0)
-        annotations.forEach((annotation, index) => {
-            chart.removeAnnotation(annotation['id'])
-        })
-    chart.clearAnnotations();
-}
-
-// Toggle
-$('#annotations').click(() => {
-    updateAnnotations();
+$("annotations").setAttribute("aria-pressed", String(state.annotations));
+$("annotations").addEventListener("click", (e) => {
+    state.annotations = !state.annotations;
+    store.set("annotations", String(state.annotations));
+    e.currentTarget.setAttribute("aria-pressed", String(state.annotations));
+    drawAnnotations();
 });
-$('#dark-mode').click(() => {
-    toggleDarkMode();
-});
+$("log-toggle").addEventListener("click", () => setLogOpen(!log.open));
+$("log-pause").addEventListener("click", () => setLogPaused(!log.paused));
 
-$('.dropdown').click(() => {
-    $('.dropdown').toggleClass('is-active');
-});
-
-// Input date
-$('#startDate').change(() => {
-    startDate = new Date($('#startDate').val());
-    getStreamerData(currentStreamer);
-});
-$('#endDate').change(() => {
-    endDate = new Date($('#endDate').val());
-    getStreamerData(currentStreamer);
-});
+chart.render().then(themeChart);
+$("end").value = isoDate(new Date());
+$("start").value = state.days > 0 ? isoDate(new Date(Date.now() - state.days * DAY)) : "";
+markPreset();
+loadStreamers().then(() => state.loaded || loadData());
+setInterval(loadStreamers, REFRESH_MS);
+setLogOpen(store.get("logOpen", "false") === "true");
