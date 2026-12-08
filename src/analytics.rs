@@ -231,20 +231,10 @@ fn day_ms(date: Option<&str>, end_of_day: bool) -> Option<i64> {
 
 /// Filters a streamer file to [start, end]. With no points in range, draws a flat "No Stream" line
 /// at the last balance before the range, like upstream.
-pub fn filter_data(mut data: Value, start: Option<&str>, end: Option<&str>) -> Value {
-    let start = day_ms(start, false).unwrap_or(0);
-    let end = day_ms(end, true).unwrap_or_else(|| {
-        day_ms(
-            Some(
-                &TimeZone::UTC
-                    .to_datetime(Timestamp::now())
-                    .date()
-                    .to_string(),
-            ),
-            true,
-        )
-        .unwrap()
-    });
+/// `start` and `end` are epoch milliseconds; open ends mean "from the beginning" and "now".
+pub fn filter_data(mut data: Value, start: Option<i64>, end: Option<i64>) -> Value {
+    let start = start.unwrap_or(0);
+    let end = end.unwrap_or_else(|| Timestamp::now().as_millisecond());
     let all: Vec<Value> = data["series"].as_array().cloned().unwrap_or_default();
     let x = |v: &Value| v["x"].as_i64().unwrap_or(0);
     let y = |v: &Value| v["y"].as_i64().unwrap_or(0);
@@ -382,6 +372,10 @@ async fn streamers(State(w): State<Arc<Web>>) -> Response {
 
 #[derive(Deserialize)]
 struct Range {
+    /// Range bounds in epoch ms, as the browser computes them in its own time zone.
+    from: Option<i64>,
+    to: Option<i64>,
+    /// Upstream's UTC day bounds, still accepted.
     #[serde(rename = "startDate")]
     start: Option<String>,
     #[serde(rename = "endDate")]
@@ -423,7 +417,9 @@ async fn streamer_json(
                 format!("Error decoding JSON in file '{name}': {e}"),
             )
         })?;
-        Ok(filter_data(data, r.start.as_deref(), r.end.as_deref()))
+        let start = r.from.or_else(|| day_ms(r.start.as_deref(), false));
+        let end = r.to.or_else(|| day_ms(r.end.as_deref(), true));
+        Ok(filter_data(data, start, end))
     })
     .await
     .unwrap_or_else(|e| Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())));
@@ -465,6 +461,10 @@ async fn log_tail(State(w): State<Arc<Web>>, Query(q): Query<LogQuery>) -> Respo
         f.seek(SeekFrom::Start(from))?;
         let mut buf = Vec::new();
         f.take(4 * 1024 * 1024).read_to_end(&mut buf)?;
+        // end on a line boundary, so no line or multi-byte character is split between polls
+        if let Some(p) = buf.iter().rposition(|&b| b == b'\n') {
+            buf.truncate(p + 1);
+        }
         Ok((buf, from))
     })
     .await;
@@ -508,7 +508,11 @@ mod tests {
             {"x": day + 2000, "y": 9, "z": "Watch"},
             {"x": day + 1000, "y": 7, "z": "Claim"}
         ], "annotations": [{"x": day + 5, "label": {}}, {"x": day - 5, "label": {}}]});
-        let f = filter_data(data.clone(), Some("2026-01-10"), Some("2026-01-10"));
+        let f = filter_data(
+            data.clone(),
+            day_ms(Some("2026-01-10"), false),
+            day_ms(Some("2026-01-10"), true),
+        );
         let ys: Vec<i64> = f["series"]
             .as_array()
             .unwrap()
@@ -519,13 +523,21 @@ mod tests {
         assert_eq!(f["previous"], 5);
         assert_eq!(f["annotations"].as_array().unwrap().len(), 1);
 
-        let f = filter_data(data.clone(), Some("2026-02-01"), Some("2026-02-02"));
+        let f = filter_data(
+            data.clone(),
+            day_ms(Some("2026-02-01"), false),
+            day_ms(Some("2026-02-02"), true),
+        );
         let s = f["series"].as_array().unwrap();
         assert_eq!(s.len(), 2);
         assert_eq!(s[0]["y"], 9);
         assert_eq!(s[0]["z"], "No Stream");
 
-        let f = filter_data(data, Some("2025-01-01"), Some("2025-01-02"));
+        let f = filter_data(
+            data,
+            day_ms(Some("2025-01-01"), false),
+            day_ms(Some("2025-01-02"), true),
+        );
         assert!(f["series"].as_array().unwrap().is_empty());
     }
 

@@ -20,6 +20,7 @@ const state = {
     data: null,
     dataTimer: null,
     loaded: false,
+    seq: 0, // bumped per load; an older response is dropped
 };
 
 function cssVar(name) {
@@ -193,6 +194,7 @@ function markPreset() {
 async function loadData() {
     clearTimeout(state.dataTimer);
     state.loaded = true;
+    const seq = ++state.seq;
     const name = state.current;
     if (!name) {
         $("title").textContent = "No channels yet";
@@ -202,17 +204,19 @@ async function loadData() {
     }
     $("title").textContent = displayName(name);
     const { start, end } = range();
-    const q = new URLSearchParams({ endDate: end });
-    if (start) q.set("startDate", start);
+    // local day bounds, so "today" ends at the user's midnight, not UTC's
+    const q = new URLSearchParams({ to: new Date(`${end}T23:59:59.999`).getTime() });
+    if (start) q.set("from", new Date(`${start}T00:00:00`).getTime());
     try {
         const res = await fetch(`json/${encodeURIComponent(name)}?${q}`);
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-        if (name !== state.current) return; // switched while loading
+        if (seq !== state.seq) return; // a newer load started meanwhile
         state.data = data;
         render(data);
     } catch (e) {
-        if (name === state.current) $("subtitle").textContent = `Could not load data: ${e.message || e}`;
+        if (seq !== state.seq) return;
+        $("subtitle").textContent = `Could not load data: ${e.message || e}`;
     }
     state.dataTimer = setTimeout(loadData, REFRESH_MS);
 }
@@ -284,7 +288,7 @@ function renderReasons(reasons, earned) {
 
 // ---------- log ----------
 
-const log = { open: false, paused: false, offset: 0, timer: null, partial: "", MAX_LINES: 1500 };
+const log = { open: false, paused: false, offset: 0, timer: null, partial: "", seq: 0, MAX_LINES: 1500 };
 
 function lineClass(line) {
     if (/\bERROR\b/.test(line)) return "error";
@@ -295,10 +299,12 @@ function lineClass(line) {
 
 async function pollLog() {
     clearTimeout(log.timer);
+    const seq = ++log.seq; // a poll still in flight from before a pause/hide gets dropped
     if (!log.open || log.paused) return;
     try {
         const res = await fetch(`log?lastIndex=${log.offset}`);
         const text = await res.text();
+        if (seq !== log.seq) return;
         if (res.ok) {
             log.offset = parseInt(res.headers.get("X-Log-Offset")) || 0;
             appendLog(text);
@@ -306,7 +312,7 @@ async function pollLog() {
             appendLog("No log file yet. Set save = true under [logger] to write one.\n");
         }
     } catch { /* retry on the next tick */ }
-    log.timer = setTimeout(pollLog, 2000);
+    if (seq === log.seq) log.timer = setTimeout(pollLog, 2000);
 }
 
 function appendLog(text) {
