@@ -464,6 +464,11 @@ fn prediction_user(m: &Arc<Miner>, i: usize, kind: &str, d: &Value) {
             record(m, move |a| a.annotation(&login, &rtype, &title));
             m.predictions.lock().unwrap().remove(event_id);
         }
+        // the confirmation was missed (e.g. during a reconnect): still settle the entry
+        "prediction-result" => {
+            drop(preds);
+            m.predictions.lock().unwrap().remove(event_id);
+        }
         "prediction-made" => {
             p.bet_confirmed = true;
             drop(preds);

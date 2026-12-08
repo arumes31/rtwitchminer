@@ -235,5 +235,8 @@ async fn main() -> Result<()> {
     shutdown_signal().await;
     info!("Shutting down");
     m.report(started);
+    if let Some(a) = &analytics {
+        a.flush();
+    }
     Ok(())
 }

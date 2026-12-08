@@ -523,7 +523,14 @@ impl Miner {
                 json!({"input": {"eventID": event_id, "outcomeID": d.id, "points": d.amount, "transactionID": hex_token(16)}}),
             )
             .await;
-        if let Some(code) = r["data"]["makePrediction"]["error"]["code"].as_str() {
+        let code = r["data"]["makePrediction"]["error"]["code"].as_str();
+        if code.is_some() || r.is_null() {
+            // not placed: let the resolution forget it
+            if let Some(p) = self.predictions.lock().unwrap().get_mut(&event_id) {
+                p.bet_submitted = false;
+            }
+        }
+        if let Some(code) = code {
             self.event(
                 Event::BetFailed,
                 &format!("Failed to place bet, error: {code}"),

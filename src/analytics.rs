@@ -20,11 +20,17 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tracing::{info, warn};
 
+enum Job {
+    Write(String, &'static str, Value),
+    /// Answered once everything queued before it is on disk.
+    Flush(std::sync::mpsc::SyncSender<()>),
+}
+
 pub struct Analytics {
     dir: PathBuf,
     write_lock: Mutex<()>,
     /// Set by `start_writer`: writes then go, in call order, to one background thread.
-    writer: OnceLock<Sender<(String, &'static str, Value)>>,
+    writer: OnceLock<Sender<Job>>,
     summary_cache: Mutex<HashMap<String, (SystemTime, u64, i64, i64)>>,
 }
 
@@ -74,20 +80,35 @@ impl Analytics {
     /// Moves file writes off the async threads. A single thread keeps them in order; the
     /// timestamps are taken when an event is recorded, not when it is written.
     pub fn start_writer(self: &Arc<Self>) {
-        let (tx, rx) = std::sync::mpsc::channel::<(String, &'static str, Value)>();
+        let (tx, rx) = std::sync::mpsc::channel::<Job>();
         let a = self.clone();
         std::thread::spawn(move || {
-            for (streamer, key, item) in rx {
-                a.append(&streamer, key, item);
+            for job in rx {
+                match job {
+                    Job::Write(streamer, key, item) => a.append(&streamer, key, item),
+                    Job::Flush(done) => {
+                        let _ = done.send(());
+                    }
+                }
             }
         });
         let _ = self.writer.set(tx);
     }
 
+    /// Waits (up to 5 s) until queued writes are on disk; call before exiting.
+    pub fn flush(&self) {
+        if let Some(tx) = self.writer.get() {
+            let (done, wait) = std::sync::mpsc::sync_channel(1);
+            if tx.send(Job::Flush(done)).is_ok() {
+                let _ = wait.recv_timeout(std::time::Duration::from_secs(5));
+            }
+        }
+    }
+
     fn record(&self, streamer: &str, key: &'static str, item: Value) {
         match self.writer.get() {
             Some(tx) => {
-                let _ = tx.send((streamer.to_string(), key, item));
+                let _ = tx.send(Job::Write(streamer.to_string(), key, item));
             }
             None => self.append(streamer, key, item),
         }
@@ -504,6 +525,27 @@ mod tests {
 
         let f = filter_data(data, Some("2025-01-01"), Some("2025-01-02"));
         assert!(f["series"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn writer_thread_keeps_order_and_flushes() {
+        let dir = std::env::temp_dir().join(format!("rtm-writer-{}", std::process::id()));
+        let a = Arc::new(Analytics::new(dir.clone()).unwrap());
+        a.start_writer();
+        for p in 1..=20 {
+            a.series("w", p, "WATCH");
+        }
+        a.flush();
+        let v: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("w.json")).unwrap()).unwrap();
+        let ys: Vec<i64> = v["series"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["y"].as_i64().unwrap())
+            .collect();
+        assert_eq!(ys, (1..=20).collect::<Vec<_>>());
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]
