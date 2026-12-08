@@ -47,7 +47,13 @@ async fn run(
     ] {
         tx.send(Message::Text(line.into())).await?;
     }
-    while let Some(msg) = rx.next().await {
+    loop {
+        // Twitch PINGs about every 5 minutes; silence means a dead connection
+        let msg = match tokio::time::timeout(Duration::from_secs(6 * 60), rx.next()).await {
+            Err(_) => anyhow::bail!("no message for 6 minutes"),
+            Ok(None) => anyhow::bail!("connection closed"),
+            Ok(Some(msg)) => msg,
+        };
         let Message::Text(text) = msg? else { continue };
         for line in text.lines() {
             if let Some(rest) = line.strip_prefix("PING") {
@@ -66,7 +72,6 @@ async fn run(
             }
         }
     }
-    anyhow::bail!("connection closed")
 }
 
 /// `:nick!nick@nick.tmi.twitch.tv PRIVMSG #chan :text` -> (nick, text)

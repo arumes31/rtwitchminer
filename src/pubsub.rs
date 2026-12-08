@@ -209,6 +209,13 @@ fn ts(s: &str) -> Timestamp {
     s.parse().unwrap_or_else(|_| Timestamp::now())
 }
 
+/// Writes analytics off the async threads: each write rewrites the streamer's whole file.
+fn record(m: &Miner, f: impl FnOnce(&crate::analytics::Analytics) + Send + 'static) {
+    if let Some(a) = m.analytics.clone() {
+        tokio::task::spawn_blocking(move || f(&a));
+    }
+}
+
 /// Runs a slow follow-up (a GQL call) without blocking the read loop.
 fn later<F, Fut>(m: &Arc<Miner>, f: F)
 where
@@ -236,16 +243,16 @@ fn handle(m: &Arc<Miner>, msg: PubsubMessage) {
                 s.points_rev += 1;
                 s.login.clone()
             };
-            if let Some(a) = &m.analytics {
-                a.series(
-                    &login,
-                    balance,
+            {
+                let (login, label) = (
+                    login.clone(),
                     if kind == "points-earned" {
-                        &reason
+                        reason.clone()
                     } else {
-                        "Spent"
+                        "Spent".to_string()
                     },
                 );
+                record(m, move |a| a.series(&login, balance, &label));
             }
             if kind == "points-earned" {
                 let earned = d["point_gain"]["total_points"].as_i64().unwrap_or(0);
@@ -259,9 +266,9 @@ fn handle(m: &Arc<Miner>, msg: PubsubMessage) {
                     Some(e) => m.event(e, &text),
                     None => info!("{text}"),
                 }
-                if let Some(a) = &m.analytics {
-                    a.annotation(&login, &reason, &format!("+{earned} - {reason}"));
-                }
+                record(m, move |a| {
+                    a.annotation(&login, &reason, &format!("+{earned} - {reason}"))
+                });
             }
         }
         ("community-points-user-v1", "claim-available") => {
@@ -376,7 +383,13 @@ fn prediction_channel(m: &Arc<Miner>, i: usize, kind: &str, d: &Value, timestamp
             });
         }
         "event-updated" => {
-            if let Some(p) = m.predictions.lock().unwrap().get_mut(&event_id) {
+            let mut preds = m.predictions.lock().unwrap();
+            if let Some(p) = preds.get_mut(&event_id) {
+                // a finished event without our bet gets no result message: forget it here
+                if matches!(status.as_str(), "RESOLVED" | "CANCELED") && !p.bet_confirmed {
+                    preds.remove(&event_id);
+                    return;
+                }
                 p.status = status;
                 // once decided, the numbers stay as they were when the bet was placed
                 if p.bet.decision.is_none() {
@@ -447,20 +460,19 @@ fn prediction_user(m: &Arc<Miner>, i: usize, kind: &str, d: &Value) {
                     _ => {}
                 }
             }
-            if let Some(a) = &m.analytics {
-                a.annotation(&login, &rtype, &title);
-            }
+            record(m, move |a| a.annotation(&login, &rtype, &title));
+            m.predictions.lock().unwrap().remove(event_id);
         }
         "prediction-made" => {
             p.bet_confirmed = true;
             drop(preds);
-            if let Some(a) = &m.analytics {
+            record(m, move |a| {
                 a.annotation(
                     &login,
                     "PREDICTION_MADE",
                     &format!("Decision: {} - {title}", decision.choice),
-                );
-            }
+                )
+            });
         }
         _ => {}
     }

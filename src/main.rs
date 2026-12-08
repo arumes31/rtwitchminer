@@ -87,6 +87,25 @@ fn init_logging(
     Ok(guard)
 }
 
+/// Retries a request three times with growing pauses; a final failure ends startup so the
+/// restart policy tries again, instead of running with missing channels.
+async fn retry<T, F: std::future::Future<Output = Result<T>>>(
+    mut f: impl FnMut() -> F,
+) -> Result<T> {
+    let mut attempt = 0;
+    loop {
+        match f().await {
+            Ok(v) => return Ok(v),
+            Err(e) if attempt < 3 => {
+                attempt += 1;
+                info!("{e:#}, retrying");
+                tokio::time::sleep(std::time::Duration::from_secs(5 * attempt)).await;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 async fn shutdown_signal() {
     #[cfg(unix)]
     {
@@ -166,9 +185,8 @@ async fn main() -> Result<()> {
     };
     cfg.streamers.iter().cloned().for_each(&mut push);
     if cfg.followers {
-        let f = tw
-            .followers(cfg.followers_order == config::FollowersOrder::Desc)
-            .await;
+        let desc = cfg.followers_order == config::FollowersOrder::Desc;
+        let f = retry(|| tw.followers(desc)).await?;
         info!("Load {} followers from your profile!", f.len());
         f.into_iter().for_each(&mut push);
     }
@@ -180,20 +198,8 @@ async fn main() -> Result<()> {
     let mut streamers = Vec::new();
     for login in &logins {
         jitter(0.3, 0.7).await;
-        let mut attempt = 0;
-        let id = loop {
-            match tw.channel_id(login).await {
-                Ok(id) => break id,
-                // a failed request is not a missing channel: retry, then give up and let the restart policy retry
-                Err(e) if attempt < 3 => {
-                    attempt += 1;
-                    info!("{e:#}, retrying");
-                    tokio::time::sleep(std::time::Duration::from_secs(5 * attempt)).await;
-                }
-                Err(e) => return Err(e),
-            }
-        };
-        match id {
+        // a failed request is not a missing channel
+        match retry(|| tw.channel_id(login)).await? {
             Some(id) => streamers.push(Streamer::new(login, id, cfg.settings_for(login))),
             None => info!("Streamer {login} does not exist"),
         }
@@ -204,16 +210,8 @@ async fn main() -> Result<()> {
     if claim_startup {
         m.claim_all_drops_from_inventory().await;
     }
-    for i in 0..m.streamers.len() {
-        jitter(0.3, 0.7).await;
-        m.load_channel_points_context(i).await;
-        m.check_streamer_online(i).await;
-        let mut s = m.s(i);
-        s.start_points = s.channel_points;
-        drop(s);
-        m.toggle_chat(i);
-    }
 
+    // start mining right away; channels join as their context loads below
     if m.streamers
         .iter()
         .any(|s| s.lock().unwrap().settings.claim_drops)
@@ -223,6 +221,17 @@ async fn main() -> Result<()> {
     tokio::spawn(m.clone().minute_watcher());
     tokio::spawn(m.clone().refresh_context());
     pubsub::start(m.clone());
+
+    for i in 0..m.streamers.len() {
+        jitter(0.3, 0.7).await;
+        m.load_channel_points_context(i).await;
+        m.check_streamer_online(i).await;
+        let mut s = m.s(i);
+        s.start_points = s.channel_points;
+        drop(s);
+        m.toggle_chat(i);
+    }
+    info!("All {} streamers loaded", m.streamers.len());
 
     shutdown_signal().await;
     info!("Shutting down");

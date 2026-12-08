@@ -17,6 +17,8 @@ const BROWSER_UA: &str = "Mozilla/5.0 (X11; Linux x86_64; rv:85.0) Gecko/2010010
 const DEFAULT_CLIENT_VERSION: &str = "ef928475-9403-42f2-8a34-55784bd08e16";
 const GQL_URL: &str = "https://gql.twitch.tv/gql";
 const PAGE_CACHE: Duration = Duration::from_secs(3600);
+/// After a failed page scrape, keep the old value this long before trying again.
+const RETRY_AFTER: Duration = Duration::from_secs(300);
 
 /// Persisted GraphQL operation: (operationName, sha256Hash).
 pub type Op = (&'static str, &'static str);
@@ -112,9 +114,11 @@ pub fn hex_token(bytes: usize) -> String {
         .collect()
 }
 
+#[derive(Default)]
 struct Cached {
     value: String,
     at: Option<Instant>,
+    failed_at: Option<Instant>,
 }
 
 pub struct Twitch {
@@ -125,6 +129,8 @@ pub struct Twitch {
     device_id: String,
     client_session: String,
     client_version: Mutex<Cached>,
+    /// One refresh at a time; the other callers wait and reuse its result.
+    version_refresh: tokio::sync::Mutex<()>,
     spade_url: Mutex<Cached>,
     build_id_re: Regex,
     settings_re: Regex,
@@ -146,12 +152,10 @@ impl Twitch {
             client_session: hex_token(16),
             client_version: Mutex::new(Cached {
                 value: DEFAULT_CLIENT_VERSION.into(),
-                at: None,
+                ..Default::default()
             }),
-            spade_url: Mutex::new(Cached {
-                value: String::new(),
-                at: None,
-            }),
+            version_refresh: tokio::sync::Mutex::new(()),
+            spade_url: Mutex::new(Cached::default()),
             build_id_re: Regex::new(r#"window\.__twilightBuildID\s*=\s*"([0-9a-fA-F-]{36})""#)?,
             settings_re: Regex::new(
                 r"(https://static\.twitchcdn\.net/config/settings.*?js|https://assets\.twitch\.tv/config/settings.*?\.js)",
@@ -308,7 +312,11 @@ impl Twitch {
 
     /// Twitch rejects stale client versions, so read the current build id from the home page (hourly).
     async fn client_version(&self) -> String {
-        if let Some(v) = fresh(&self.client_version) {
+        if let Some(Some(v)) = cached(&self.client_version) {
+            return v;
+        }
+        let _refresh = self.version_refresh.lock().await;
+        if let Some(Some(v)) = cached(&self.client_version) {
             return v;
         }
         let found = async {
@@ -327,17 +335,14 @@ impl Twitch {
             Ok(Some(v)) => {
                 c.value = v;
                 c.at = Some(Instant::now());
+                c.failed_at = None;
             }
             failed => {
                 match failed {
                     Ok(_) => debug!("client version: no build id on home page"),
                     Err(e) => debug!("client version: {e:#}"),
                 }
-                // retry in 5 minutes rather than trusting the old value for another hour
-                // shortcut: on a monotonic clock younger than 55 minutes this falls back to the full hour
-                c.at = Instant::now()
-                    .checked_sub(PAGE_CACHE - Duration::from_secs(300))
-                    .or(Some(Instant::now()));
+                c.failed_at = Some(Instant::now());
             }
         }
         c.value.clone()
@@ -345,8 +350,8 @@ impl Twitch {
 
     /// The minute-watched endpoint comes from the settings JS linked on a channel page (hourly).
     pub async fn spade_url(&self, channel_login: &str) -> Option<String> {
-        if let Some(v) = fresh(&self.spade_url) {
-            return Some(v);
+        if let Some(v) = cached(&self.spade_url) {
+            return v;
         }
         let found = async {
             let page = self
@@ -383,11 +388,13 @@ impl Twitch {
                 let mut c = self.spade_url.lock().unwrap();
                 c.value = v.clone();
                 c.at = Some(Instant::now());
+                c.failed_at = None;
                 Some(v)
             }
             Err(e) => {
                 warn!("Something went wrong during extraction of 'spade_url': {e:#}");
-                let c = self.spade_url.lock().unwrap();
+                let mut c = self.spade_url.lock().unwrap();
+                c.failed_at = Some(Instant::now());
                 (!c.value.is_empty()).then(|| c.value.clone())
             }
         }
@@ -404,7 +411,8 @@ impl Twitch {
         Ok(r["data"]["user"]["id"].as_str().map(String::from))
     }
 
-    pub async fn followers(&self, desc: bool) -> Vec<String> {
+    /// All followed channels; Err when a page fails, so a partial list is never used.
+    pub async fn followers(&self, desc: bool) -> Result<Vec<String>> {
         let mut out = Vec::new();
         let mut cursor = String::new();
         loop {
@@ -416,7 +424,7 @@ impl Twitch {
                 .await;
             let follows = &r["data"]["user"]["follows"];
             let Some(edges) = follows["edges"].as_array() else {
-                return out;
+                bail!("cannot load followed channels");
             };
             for e in edges {
                 if let Some(l) = e["node"]["login"].as_str() {
@@ -425,7 +433,7 @@ impl Twitch {
                 cursor = e["cursor"].as_str().unwrap_or_default().to_string();
             }
             if follows["pageInfo"]["hasNextPage"].as_bool() != Some(true) || edges.is_empty() {
-                return out;
+                return Ok(out);
             }
         }
     }
@@ -459,7 +467,7 @@ impl Twitch {
             return Ok(false);
         }
         let master = master.text().await?;
-        let Some(variant) = last_url(&master, 0) else {
+        let Some(variant) = last_url(&master) else {
             return Ok(false);
         };
         let list = self
@@ -472,7 +480,7 @@ impl Twitch {
             return Ok(false);
         }
         let list = list.text().await?;
-        let Some(segment) = last_url(&list, 0) else {
+        let Some(segment) = last_url(&list) else {
             return Ok(false);
         };
         let head = self
@@ -508,21 +516,21 @@ impl Twitch {
     }
 }
 
-fn fresh(c: &Mutex<Cached>) -> Option<String> {
+/// Some(value) while the cache is fresh or a failed refresh is backing off (value None if never
+/// found); None means fetch now.
+fn cached(c: &Mutex<Cached>) -> Option<Option<String>> {
     let c = c.lock().unwrap();
-    c.at.filter(|t| t.elapsed() < PAGE_CACHE)
-        .map(|_| c.value.clone())
-        .filter(|v| !v.is_empty())
+    let hold = c.at.is_some_and(|t| t.elapsed() < PAGE_CACHE)
+        || c.failed_at.is_some_and(|t| t.elapsed() < RETRY_AFTER);
+    hold.then(|| (!c.value.is_empty()).then(|| c.value.clone()))
 }
 
-/// The last `nth` (0 = last) line of a playlist that is an http(s) URL.
-fn last_url(playlist: &str, nth: usize) -> Option<String> {
+/// The last line of a playlist that is an http(s) URL (the lowest quality / newest segment).
+fn last_url(playlist: &str) -> Option<String> {
     playlist
         .lines()
         .map(str::trim)
-        .filter(|l| l.starts_with("http://") || l.starts_with("https://"))
-        .rev()
-        .nth(nth)
+        .rfind(|l| l.starts_with("http://") || l.starts_with("https://"))
         .map(String::from)
 }
 
@@ -561,8 +569,23 @@ mod tests {
     #[test]
     fn playlist_last_url_skips_tags() {
         let p = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nhttps://a/high.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=2\nhttps://a/low.m3u8\n";
-        assert_eq!(last_url(p, 0).as_deref(), Some("https://a/low.m3u8"));
-        assert_eq!(last_url("#EXTM3U\n", 0), None);
+        assert_eq!(last_url(p).as_deref(), Some("https://a/low.m3u8"));
+        assert_eq!(last_url("#EXTM3U\n"), None);
+    }
+
+    #[test]
+    fn cache_backs_off_after_failure() {
+        let c = Mutex::new(Cached::default());
+        assert_eq!(cached(&c), None); // never fetched: fetch now
+        c.lock().unwrap().failed_at = Some(Instant::now());
+        assert_eq!(cached(&c), Some(None)); // failed, nothing known: wait, no value
+        c.lock().unwrap().value = "v".into();
+        assert_eq!(cached(&c), Some(Some("v".into())));
+        // backoff over (skipped on a monotonic clock too young to go back that far)
+        if let Some(t) = Instant::now().checked_sub(RETRY_AFTER * 2) {
+            c.lock().unwrap().failed_at = Some(t);
+            assert_eq!(cached(&c), None);
+        }
     }
 
     #[test]

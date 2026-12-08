@@ -281,3 +281,24 @@ impl std::fmt::Display for Streamer {
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn state_changes_bump_revision() {
+        let cfg: crate::config::Config = toml::from_str("username = \"u\"").unwrap();
+        let mut s = Streamer::new("A", "1".into(), cfg.settings_for("a"));
+        let rev = s.state_rev;
+        assert!(s.set_online());
+        assert!(!s.set_online()); // no change, no bump
+        assert_eq!(s.state_rev, rev + 1);
+        s.stream.update_minute_watched();
+        assert!(s.set_offline());
+        assert_eq!(s.state_rev, rev + 2);
+        // a refresh that captured `rev` must now see it is stale
+        assert_ne!(s.state_rev, rev);
+        assert!(s.stream.minute_watched_at.is_none());
+    }
+}

@@ -56,7 +56,12 @@ impl Notifier {
             let req = self
                 .http
                 .post(&d.webhook)
-                .form(&[("content", text.as_str()), ("username", "rtwitchminer")]);
+                // chat text is forwarded as-is: never let it ping @everyone, roles or users
+                .json(&serde_json::json!({
+                    "content": text,
+                    "username": "rtwitchminer",
+                    "allowed_mentions": {"parse": []},
+                }));
             spawn(req, "Discord");
         }
         if let Some(t) = self.telegram.as_ref().filter(|t| t.events.contains(&event)) {
