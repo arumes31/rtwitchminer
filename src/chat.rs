@@ -35,6 +35,8 @@ pub fn start(
     tokio::spawn(async move {
         let mention = mention.to_lowercase();
         let mut channels = BTreeSet::new();
+        // the join limit is per account, so its pause carries over reconnects
+        let mut next_join = tokio::time::Instant::now();
         loop {
             // no channel to sit in: wait for one before connecting
             while channels.is_empty() {
@@ -43,7 +45,17 @@ pub fn start(
                     None => return,
                 }
             }
-            let secs = match run(&user, &token, &mention, &notify, &mut channels, &mut cmds).await {
+            let secs = match run(
+                &user,
+                &token,
+                &mention,
+                &notify,
+                &mut channels,
+                &mut cmds,
+                &mut next_join,
+            )
+            .await
+            {
                 // Twitch asked us to move (maintenance): come back quickly
                 Ok(()) => rand::rng().random_range(1..=5),
                 Err(e) => {
@@ -85,6 +97,7 @@ async fn run(
     notify: &Notifier,
     channels: &mut BTreeSet<String>,
     cmds: &mut UnboundedReceiver<Cmd>,
+    next_join: &mut tokio::time::Instant,
 ) -> anyhow::Result<()> {
     let (ws, _) = tokio_tungstenite::connect_async(URL).await?;
     let (mut tx, mut rx) = ws.split();
@@ -92,7 +105,7 @@ async fn run(
         tx.send(Message::Text(line.into())).await?;
     }
     let mut pending: VecDeque<String> = channels.iter().cloned().collect();
-    let mut tick = tokio::time::interval(JOIN_TICK);
+    let mut tick = tokio::time::interval_at(*next_join, JOIN_TICK);
     // a stalled send must not release several join batches back to back
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last_msg = Instant::now();
@@ -111,6 +124,7 @@ async fn run(
                     }
                     // count the pause from the end of a batch, in case the sends were slow
                     tick.reset();
+                    *next_join = tokio::time::Instant::now() + JOIN_TICK;
                 }
             }
             c = cmds.recv() => match c {
@@ -133,6 +147,7 @@ async fn run(
                 let Some(msg) = msg else { anyhow::bail!("connection closed") };
                 last_msg = Instant::now();
                 let Message::Text(text) = msg? else { continue };
+                let mut reconnect = false;
                 for line in text.lines() {
                     if let Some(rest) = line.strip_prefix("PING") {
                         tx.send(Message::Text(format!("PONG{rest}").into())).await?;
@@ -144,13 +159,17 @@ async fn run(
                             );
                         }
                     } else if is_reconnect(line) {
+                        // finish this message first: a mention may follow in it
                         debug!("irc: Twitch asked to reconnect");
-                        return Ok(());
+                        reconnect = true;
                     } else if line.contains("Login authentication failed") {
                         anyhow::bail!("login authentication failed");
                     } else {
                         debug!("irc: {line}");
                     }
+                }
+                if reconnect {
+                    return Ok(());
                 }
             }
         }
