@@ -15,7 +15,7 @@ one small static binary (or a distroless image) in place of a Python runtime.
 - Drop campaign progress and automatic claiming
 - Chat presence, with mention notifications
 - Notifications to Discord, Telegram or a generic webhook
-- Analytics dashboard with point history per channel, served from the binary (no CDN)
+- Web dashboard: searchable channel list, balance and gains per range, a "where points came from" breakdown, live log, light and dark theme; served from the binary (no CDN)
 - Login through the Twitch TV device code flow; the token is saved in `cookies/<user>.json`
 
 ## Quick start with Docker
@@ -98,7 +98,7 @@ chat over WebSocket, as the upstream project does.
 - Config is TOML instead of a Python script; the password option is gone (Twitch login is device-code only).
 - The client version and the spade URL are cached for an hour instead of fetched before every request.
 - A corrupt analytics file is moved aside (`*.corrupt-<time>`) instead of failing every write.
-- The dashboard's log view sends only the tail of the log, not the whole file, and loads its scripts locally.
+- The dashboard is redesigned: a searchable sidebar for many channels, range presets, stat cards and a points-by-reason breakdown. It needs no jQuery or Bulma, and its log view sends only the tail of the log.
 - Drop campaigns are matched to streams by game id.
 - Not ported: Matrix, Pushover and Gotify notifications, and the browser cookie login fallback.
 
@@ -107,4 +107,4 @@ chat over WebSocket, as the upstream project does.
 GPL-3.0-or-later, like the project it is ported from. Credit to
 [Tkd-Alex](https://github.com/Tkd-Alex/Twitch-Channel-Points-Miner-v2) and
 [rdavydov](https://github.com/rdavydov/Twitch-Channel-Points-Miner-v2).
-Vendored dashboard libraries: ApexCharts (MIT), jQuery (MIT), Bulma (MIT).
+Vendored dashboard library: ApexCharts (MIT).

@@ -298,16 +298,10 @@ fn asset(name: &str) -> Option<(&'static str, &'static [u8])> {
     Some(match name {
         "script.js" => ("text/javascript", include_bytes!("../assets/script.js")),
         "style.css" => ("text/css", include_bytes!("../assets/style.css")),
-        "dark-theme.css" => ("text/css", include_bytes!("../assets/dark-theme.css")),
         "apexcharts.min.js" => (
             "text/javascript",
             include_bytes!("../assets/vendor/apexcharts.min.js"),
         ),
-        "jquery.min.js" => (
-            "text/javascript",
-            include_bytes!("../assets/vendor/jquery.min.js"),
-        ),
-        "bulma.min.css" => ("text/css", include_bytes!("../assets/vendor/bulma.min.css")),
         _ => return None,
     })
 }
