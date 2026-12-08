@@ -237,11 +237,9 @@ impl Miner {
                 self.notify.clone(),
             );
             chats.insert(i, h);
-        } else if !join {
-            if let Some(h) = chats.remove(&i) {
-                info!("Leave IRC Chat: {login}");
-                h.abort();
-            }
+        } else if !join && let Some(h) = chats.remove(&i) {
+            info!("Leave IRC Chat: {login}");
+            h.abort();
         }
     }
 

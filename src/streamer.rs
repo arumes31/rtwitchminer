@@ -112,11 +112,9 @@ impl Stream {
             "live": true,
             "channel": login,
         });
-        if include_game {
-            if let (Some(name), Some(id)) = (self.game_name(), self.game_id()) {
-                props["game"] = json!(name);
-                props["game_id"] = json!(id);
-            }
+        if include_game && let (Some(name), Some(id)) = (self.game_name(), self.game_id()) {
+            props["game"] = json!(name);
+            props["game_id"] = json!(id);
         }
         let body = json!([{"event": "minute-watched", "properties": props}]).to_string();
         self.payload = Some(base64::engine::general_purpose::STANDARD.encode(body));

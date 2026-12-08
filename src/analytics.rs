@@ -127,10 +127,11 @@ impl Analytics {
             return (0, 0);
         };
         let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-        if let Some(&(t, len, p, a)) = self.summary_cache.lock().unwrap().get(name) {
-            if t == mtime && len == meta.len() {
-                return (p, a);
-            }
+        if let Some(&(t, len, p, a)) = self.summary_cache.lock().unwrap().get(name)
+            && t == mtime
+            && len == meta.len()
+        {
+            return (p, a);
         }
         let data: Value = std::fs::read_to_string(&path)
             .ok()
@@ -204,18 +205,17 @@ pub fn filter_data(mut data: Value, start: Option<&str>, end: Option<&str>) -> V
         .cloned()
         .collect();
     series.sort_by_key(|v| (x(v), y(v)));
-    if series.is_empty() {
-        if let Some(last) = all
+    if series.is_empty()
+        && let Some(last) = all
             .iter()
             .filter(|v| x(v) <= start)
             .max_by_key(|v| (x(v), y(v)))
-        {
-            let b = y(last);
-            series = vec![
-                json!({"x": start, "y": b, "z": "No Stream"}),
-                json!({"x": end, "y": b, "z": "No Stream"}),
-            ];
-        }
+    {
+        let b = y(last);
+        series = vec![
+            json!({"x": start, "y": b, "z": "No Stream"}),
+            json!({"x": end, "y": b, "z": "No Stream"}),
+        ];
     }
     let mut ann: Vec<Value> = data["annotations"]
         .as_array()
