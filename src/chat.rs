@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
+use rand::Rng;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, warn};
@@ -42,14 +43,19 @@ pub fn start(
                     None => return,
                 }
             }
-            if let Err(e) = run(&user, &token, &mention, &notify, &mut channels, &mut cmds).await {
-                warn!("IRC chat: {e:#}");
-            }
+            let secs = match run(&user, &token, &mention, &notify, &mut channels, &mut cmds).await {
+                // Twitch asked us to move (maintenance): come back quickly
+                Ok(()) => rand::rng().random_range(1..=5),
+                Err(e) => {
+                    warn!("IRC chat: {e:#}");
+                    60
+                }
+            };
             if cmds.is_closed() {
                 return;
             }
             // keep track of joins and leaves while waiting to reconnect
-            let wait = tokio::time::sleep(Duration::from_secs(60));
+            let wait = tokio::time::sleep(Duration::from_secs(secs));
             tokio::pin!(wait);
             loop {
                 tokio::select! {
@@ -137,6 +143,9 @@ async fn run(
                                 &format!("{nick} at #{channel} wrote: {msg}"),
                             );
                         }
+                    } else if is_reconnect(line) {
+                        debug!("irc: Twitch asked to reconnect");
+                        return Ok(());
                     } else if line.contains("Login authentication failed") {
                         anyhow::bail!("login authentication failed");
                     } else {
@@ -146,6 +155,11 @@ async fn run(
             }
         }
     }
+}
+
+/// `:tmi.twitch.tv RECONNECT`: the server is about to close the connection for maintenance.
+fn is_reconnect(line: &str) -> bool {
+    line.split(' ').nth(1) == Some("RECONNECT") || line == "RECONNECT"
 }
 
 /// `:nick!nick@nick.tmi.twitch.tv PRIVMSG #chan :text` -> (nick, chan, text)
@@ -170,5 +184,9 @@ mod tests {
             Some(("bob", "chan", "hi @me"))
         );
         assert_eq!(super::parse_privmsg(":tmi.twitch.tv 001 me :Welcome"), None);
+        assert!(super::is_reconnect(":tmi.twitch.tv RECONNECT"));
+        assert!(!super::is_reconnect(
+            ":bob!bob@bob.tmi.twitch.tv PRIVMSG #chan :RECONNECT"
+        ));
     }
 }
