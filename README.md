@@ -100,6 +100,10 @@ chat over WebSocket, as the upstream project does.
 - A corrupt analytics file is moved aside (`*.corrupt-<time>`) instead of failing every write.
 - The dashboard is redesigned: a searchable sidebar for many channels, range presets, stat cards and a points-by-reason breakdown. It needs no jQuery or Bulma, and its log view sends only the tail of the log.
 - Drop campaigns are matched to streams by game id.
+- Chat presence uses one IRC connection for all channels (joins paced at Twitch's limit), not one per channel.
+- Discord messages are sent one at a time and retried after a rate limit; a PubSub `RECONNECT` reconnects within seconds.
+- Prediction refunds are netted out of the REFUND history correctly (upstream undid 0 points).
+- The dashboard's `/json` endpoint takes `from`/`to` in epoch milliseconds; upstream's `startDate`/`endDate` are gone.
 - Not ported: Matrix, Pushover and Gotify notifications, and the browser cookie login fallback.
 
 ## License

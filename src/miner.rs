@@ -1,12 +1,12 @@
 //! Orchestration, ported from upstream TwitchChannelPointsMiner.py and the logic half of Twitch.py.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use rand::Rng;
 use serde_json::{Value, json};
-use tokio::task::AbortHandle;
+use tokio::sync::mpsc::UnboundedSender;
 use tokio::time::sleep;
 use tracing::{debug, error, info, warn};
 
@@ -35,7 +35,11 @@ pub struct Miner {
     pub predictions: Mutex<HashMap<String, Prediction>>,
     pub analytics: Option<Arc<Analytics>>,
     pub notify: Arc<Notifier>,
-    chats: Mutex<HashMap<usize, AbortHandle>>,
+    chat: UnboundedSender<crate::chat::Cmd>,
+    /// Streamers whose chat we are in.
+    in_chat: Mutex<HashSet<usize>>,
+    /// channel id -> index; ids never change after startup.
+    by_channel: HashMap<String, usize>,
 }
 
 pub async fn jitter(min: f64, max: f64) {
@@ -103,6 +107,17 @@ impl Miner {
         analytics: Option<Arc<Analytics>>,
     ) -> Arc<Self> {
         let notify = Arc::new(Notifier::new(&cfg));
+        let mention = if cfg.disable_at_in_nickname {
+            tw.login.clone()
+        } else {
+            format!("@{}", tw.login)
+        };
+        let chat = crate::chat::start(tw.login.clone(), tw.token.clone(), mention, notify.clone());
+        let by_channel = streamers
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.channel_id.clone(), i))
+            .collect();
         Arc::new(Self {
             cfg,
             tw,
@@ -110,7 +125,9 @@ impl Miner {
             predictions: Mutex::new(HashMap::new()),
             analytics,
             notify,
-            chats: Mutex::new(HashMap::new()),
+            chat,
+            in_chat: Mutex::new(HashSet::new()),
+            by_channel,
         })
     }
 
@@ -119,9 +136,7 @@ impl Miner {
     }
 
     pub fn index_of(&self, channel_id: &str) -> Option<usize> {
-        self.streamers
-            .iter()
-            .position(|s| s.lock().unwrap().channel_id == channel_id)
+        self.by_channel.get(channel_id).copied()
     }
 
     pub fn event(&self, e: Event, msg: &str) {
@@ -241,25 +256,13 @@ impl Miner {
             ChatPresence::Online => online,
             ChatPresence::Offline => !online,
         };
-        let mut chats = self.chats.lock().unwrap();
-        if join && !chats.contains_key(&i) {
+        let mut in_chat = self.in_chat.lock().unwrap();
+        if join && in_chat.insert(i) {
             info!("Join IRC Chat: {login}");
-            let mention = if self.cfg.disable_at_in_nickname {
-                self.tw.login.clone()
-            } else {
-                format!("@{}", self.tw.login)
-            };
-            let h = crate::chat::spawn(
-                self.tw.login.clone(),
-                self.tw.token.clone(),
-                login,
-                mention,
-                self.notify.clone(),
-            );
-            chats.insert(i, h);
-        } else if !join && let Some(h) = chats.remove(&i) {
+            let _ = self.chat.send(crate::chat::Cmd::Join(login));
+        } else if !join && in_chat.remove(&i) {
             info!("Leave IRC Chat: {login}");
-            h.abort();
+            let _ = self.chat.send(crate::chat::Cmd::Part(login));
         }
     }
 
@@ -613,14 +616,15 @@ impl Miner {
     fn after_minute_watched(&self, i: usize) {
         let mut s = self.s(i);
         s.stream.update_minute_watched();
+        let header = format!("{} is streaming {}", *s, s.stream);
         let mut messages = Vec::new();
-        for c in &s.stream.campaigns {
-            for d in &c.drops {
-                if d.has_preconditions_met != Some(false) && d.is_printable {
+        for c in &mut s.stream.campaigns {
+            let campaign = c.to_string();
+            for d in &mut c.drops {
+                // report each step once; the next campaign sync sets the flag again on progress
+                if d.has_preconditions_met != Some(false) && std::mem::take(&mut d.is_printable) {
                     messages.push(format!(
-                        "{} is streaming {}\nCampaign: {c}\nDrop: {d}\n{}",
-                        s,
-                        s.stream,
+                        "{header}\nCampaign: {campaign}\nDrop: {d}\n{}",
                         d.progress_bar()
                     ));
                 }
@@ -737,6 +741,8 @@ impl Miner {
                 .unwrap_or_default();
             for c in &mut campaigns {
                 c.clear_drops();
+                // only progress seen in this sync is news
+                c.drops.iter_mut().for_each(|d| d.is_printable = false);
                 if let Some(p) = progress.iter().find(|p| p["id"] == c.id.as_str()) {
                     for dj in p["timeBasedDrops"].as_array().into_iter().flatten() {
                         if let Some(d) = c.drops.iter_mut().find(|d| dj["id"] == d.id.as_str()) {

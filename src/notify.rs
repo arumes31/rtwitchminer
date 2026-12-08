@@ -1,5 +1,8 @@
 //! Event notifications: Discord, Telegram and a generic webhook.
 
+use std::sync::Arc;
+use std::time::Duration;
+
 use tracing::{info, warn};
 
 use crate::config::{Config, DiscordConfig, Event, TelegramConfig, WebhookConfig};
@@ -9,6 +12,8 @@ pub struct Notifier {
     discord: Option<DiscordConfig>,
     telegram: Option<TelegramConfig>,
     webhook: Option<WebhookConfig>,
+    /// Discord allows about 5 messages per 2 s per webhook: send one at a time.
+    discord_queue: Arc<tokio::sync::Mutex<()>>,
 }
 
 fn emoji(e: Event) -> &'static str {
@@ -41,6 +46,7 @@ impl Notifier {
             discord: cfg.discord.clone(),
             telegram: cfg.telegram.clone(),
             webhook: cfg.webhook.clone(),
+            discord_queue: Arc::default(),
         }
     }
 
@@ -62,7 +68,11 @@ impl Notifier {
                     "username": "rtwitchminer",
                     "allowed_mentions": {"parse": []},
                 }));
-            spawn(req, "Discord");
+            let queue = self.discord_queue.clone();
+            tokio::spawn(async move {
+                let _turn = queue.lock().await;
+                send_discord(req).await;
+            });
         }
         if let Some(t) = self.telegram.as_ref().filter(|t| t.events.contains(&event)) {
             let req = self
@@ -91,6 +101,37 @@ impl Notifier {
     }
 }
 
+/// Sends, and on 429 waits as long as Discord asks before trying again (3 tries).
+async fn send_discord(req: reqwest::RequestBuilder) {
+    for _ in 0..3 {
+        let Some(attempt) = req.try_clone() else {
+            return;
+        };
+        match attempt.send().await {
+            Ok(r) if r.status() == reqwest::StatusCode::TOO_MANY_REQUESTS => {
+                tokio::time::sleep(retry_after(r.headers())).await;
+            }
+            Ok(r) if !r.status().is_success() => {
+                return warn!("Discord notification failed: {}", r.status());
+            }
+            Err(e) => return warn!("Discord notification failed: {}", e.without_url()),
+            Ok(_) => return,
+        }
+    }
+    warn!("Discord notification dropped: still rate limited");
+}
+
+/// Seconds from the `retry-after` header (may be fractional), capped at 60 s.
+fn retry_after(h: &reqwest::header::HeaderMap) -> Duration {
+    let secs = h
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|s| s.is_finite() && *s >= 0.0)
+        .unwrap_or(2.0);
+    Duration::from_secs_f64(secs.min(60.0))
+}
+
 fn spawn(req: reqwest::RequestBuilder, name: &'static str) {
     tokio::spawn(async move {
         match req.send().await {
@@ -102,4 +143,20 @@ fn spawn(req: reqwest::RequestBuilder, name: &'static str) {
             _ => {}
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reqwest::header::{HeaderMap, HeaderValue, RETRY_AFTER};
+
+    #[test]
+    fn retry_after_parses_and_caps() {
+        let mut h = HeaderMap::new();
+        assert_eq!(retry_after(&h), Duration::from_secs(2));
+        h.insert(RETRY_AFTER, HeaderValue::from_static("0.75"));
+        assert_eq!(retry_after(&h), Duration::from_millis(750));
+        h.insert(RETRY_AFTER, HeaderValue::from_static("9999"));
+        assert_eq!(retry_after(&h), Duration::from_secs(60));
+    }
 }

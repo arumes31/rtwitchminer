@@ -3,8 +3,8 @@
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use anyhow::Result;
@@ -14,8 +14,6 @@ use axum::http::{StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use jiff::Timestamp;
-use jiff::civil::Date;
-use jiff::tz::TimeZone;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tracing::{info, warn};
@@ -28,9 +26,8 @@ enum Job {
 
 pub struct Analytics {
     dir: PathBuf,
-    write_lock: Mutex<()>,
-    /// Set by `start_writer`: writes then go, in call order, to one background thread.
-    writer: OnceLock<Sender<Job>>,
+    /// Writes go, in call order, to one background thread.
+    writer: Sender<Job>,
     summary_cache: Mutex<HashMap<String, (SystemTime, u64, i64, i64)>>,
 }
 
@@ -66,70 +63,79 @@ fn load(path: &Path) -> Result<Value> {
     }
 }
 
-impl Analytics {
-    pub fn new(dir: PathBuf) -> Result<Self> {
-        std::fs::create_dir_all(&dir)?;
-        Ok(Self {
-            dir,
-            write_lock: Mutex::new(()),
-            writer: OnceLock::new(),
-            summary_cache: Mutex::new(HashMap::new()),
-        })
-    }
-
-    /// Moves file writes off the async threads. A single thread keeps them in order; the
-    /// timestamps are taken when an event is recorded, not when it is written.
-    pub fn start_writer(self: &Arc<Self>) {
-        let (tx, rx) = std::sync::mpsc::channel::<Job>();
-        let a = self.clone();
-        std::thread::spawn(move || {
-            for job in rx {
-                match job {
-                    Job::Write(streamer, key, item) => a.append(&streamer, key, item),
-                    Job::Flush(done) => {
-                        let _ = done.send(());
+/// Writes everything queued so far: each file is read and written once per batch.
+/// shortcut: a file is still rewritten whole per batch (a few MB for busy channels after
+/// months); move to an append-only format if that ever shows up as disk load.
+fn writer(dir: PathBuf, rx: Receiver<Job>) {
+    while let Ok(first) = rx.recv() {
+        let mut files: Vec<(String, Vec<(&'static str, Value)>)> = Vec::new();
+        let mut flushes = Vec::new();
+        for job in std::iter::once(first).chain(rx.try_iter()) {
+            match job {
+                Job::Write(streamer, key, item) => {
+                    match files.iter_mut().find(|(n, _)| *n == streamer) {
+                        Some((_, items)) => items.push((key, item)),
+                        None => files.push((streamer, vec![(key, item)])),
                     }
                 }
-            }
-        });
-        let _ = self.writer.set(tx);
-    }
-
-    /// Waits (up to 5 s) until queued writes are on disk; call before exiting.
-    pub fn flush(&self) {
-        if let Some(tx) = self.writer.get() {
-            let (done, wait) = std::sync::mpsc::sync_channel(1);
-            if tx.send(Job::Flush(done)).is_ok() {
-                let _ = wait.recv_timeout(std::time::Duration::from_secs(5));
+                Job::Flush(done) => flushes.push(done),
             }
         }
-    }
-
-    fn record(&self, streamer: &str, key: &'static str, item: Value) {
-        match self.writer.get() {
-            Some(tx) => {
-                let _ = tx.send(Job::Write(streamer.to_string(), key, item));
-            }
-            None => self.append(streamer, key, item),
+        for (streamer, items) in files {
+            append(&dir, &streamer, items);
+        }
+        for done in flushes {
+            let _ = done.send(());
         }
     }
+}
 
-    fn append(&self, streamer: &str, key: &str, item: Value) {
-        let path = self.dir.join(format!("{streamer}.json"));
-        let _guard = self.write_lock.lock().unwrap();
-        let res = load(&path).and_then(|mut data| {
+fn append(dir: &Path, streamer: &str, items: Vec<(&'static str, Value)>) {
+    let path = dir.join(format!("{streamer}.json"));
+    let res = load(&path).and_then(|mut data| {
+        for (key, item) in items {
             match data[key].as_array_mut() {
                 Some(arr) => arr.push(item),
                 None => data[key] = json!([item]),
             }
-            let tmp = path.with_extension("json.temp");
-            std::fs::write(&tmp, serde_json::to_vec(&data)?)?;
-            std::fs::rename(&tmp, &path)?;
-            Ok(())
-        });
-        if let Err(e) = res {
-            warn!("Cannot write {}: {e:#}", path.display());
         }
+        let tmp = path.with_extension("json.temp");
+        std::fs::write(&tmp, serde_json::to_vec(&data)?)?;
+        std::fs::rename(&tmp, &path)?;
+        Ok(())
+    });
+    if let Err(e) = res {
+        warn!("Cannot write {}: {e:#}", path.display());
+    }
+}
+
+impl Analytics {
+    /// Also starts the writer thread, which keeps file writes off the async threads and in
+    /// order; timestamps are taken when an event is recorded, not when it is written.
+    pub fn new(dir: PathBuf) -> Result<Self> {
+        std::fs::create_dir_all(&dir)?;
+        let (tx, rx) = std::sync::mpsc::channel::<Job>();
+        let d = dir.clone();
+        std::thread::spawn(move || writer(d, rx));
+        Ok(Self {
+            dir,
+            writer: tx,
+            summary_cache: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Waits (up to 5 s) until queued writes are on disk; call before exiting.
+    pub fn flush(&self) {
+        let (done, wait) = std::sync::mpsc::sync_channel(1);
+        if self.writer.send(Job::Flush(done)).is_ok() {
+            let _ = wait.recv_timeout(std::time::Duration::from_secs(5));
+        }
+    }
+
+    fn record(&self, streamer: &str, key: &'static str, item: Value) {
+        let _ = self
+            .writer
+            .send(Job::Write(streamer.to_string(), key, item));
     }
 
     /// Records the balance; `reason` like `WATCH_STREAK` becomes `Watch Streak`.
@@ -217,16 +223,6 @@ fn title_case(reason: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ")
-}
-
-fn day_ms(date: Option<&str>, end_of_day: bool) -> Option<i64> {
-    let d: Date = date?.parse().ok()?;
-    let t = if end_of_day {
-        d.at(23, 59, 59, 0)
-    } else {
-        d.at(0, 0, 0, 0)
-    };
-    Some(TimeZone::UTC.to_timestamp(t).ok()?.as_millisecond())
 }
 
 /// Filters a streamer file to [start, end]. With no points in range, draws a flat "No Stream" line
@@ -375,11 +371,6 @@ struct Range {
     /// Range bounds in epoch ms, as the browser computes them in its own time zone.
     from: Option<i64>,
     to: Option<i64>,
-    /// Upstream's UTC day bounds, still accepted.
-    #[serde(rename = "startDate")]
-    start: Option<String>,
-    #[serde(rename = "endDate")]
-    end: Option<String>,
 }
 
 fn valid_name(name: &str) -> bool {
@@ -417,9 +408,7 @@ async fn streamer_json(
                 format!("Error decoding JSON in file '{name}': {e}"),
             )
         })?;
-        let start = r.from.or_else(|| day_ms(r.start.as_deref(), false));
-        let end = r.to.or_else(|| day_ms(r.end.as_deref(), true));
-        Ok(filter_data(data, start, end))
+        Ok(filter_data(data, r.from, r.to))
     })
     .await
     .unwrap_or_else(|e| Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())));
@@ -502,17 +491,16 @@ mod tests {
 
     #[test]
     fn filter_range_and_no_stream_fallback() {
-        let day = day_ms(Some("2026-01-10"), false).unwrap();
+        const DAY: i64 = 86_400_000;
+        let day = 20_000 * DAY; // a midnight
+        let range = |from: i64, days: i64| (Some(from), Some(from + days * DAY - 1));
         let data = json!({"series": [
             {"x": day - 1000, "y": 5, "z": "Watch"},
             {"x": day + 2000, "y": 9, "z": "Watch"},
             {"x": day + 1000, "y": 7, "z": "Claim"}
         ], "annotations": [{"x": day + 5, "label": {}}, {"x": day - 5, "label": {}}]});
-        let f = filter_data(
-            data.clone(),
-            day_ms(Some("2026-01-10"), false),
-            day_ms(Some("2026-01-10"), true),
-        );
+        let (from, to) = range(day, 1);
+        let f = filter_data(data.clone(), from, to);
         let ys: Vec<i64> = f["series"]
             .as_array()
             .unwrap()
@@ -523,29 +511,22 @@ mod tests {
         assert_eq!(f["previous"], 5);
         assert_eq!(f["annotations"].as_array().unwrap().len(), 1);
 
-        let f = filter_data(
-            data.clone(),
-            day_ms(Some("2026-02-01"), false),
-            day_ms(Some("2026-02-02"), true),
-        );
+        let (from, to) = range(day + 20 * DAY, 2);
+        let f = filter_data(data.clone(), from, to);
         let s = f["series"].as_array().unwrap();
         assert_eq!(s.len(), 2);
         assert_eq!(s[0]["y"], 9);
         assert_eq!(s[0]["z"], "No Stream");
 
-        let f = filter_data(
-            data,
-            day_ms(Some("2025-01-01"), false),
-            day_ms(Some("2025-01-02"), true),
-        );
+        let (from, to) = range(day - 300 * DAY, 2);
+        let f = filter_data(data, from, to);
         assert!(f["series"].as_array().unwrap().is_empty());
     }
 
     #[test]
     fn writer_thread_keeps_order_and_flushes() {
         let dir = std::env::temp_dir().join(format!("rtm-writer-{}", std::process::id()));
-        let a = Arc::new(Analytics::new(dir.clone()).unwrap());
-        a.start_writer();
+        let a = Analytics::new(dir.clone()).unwrap();
         for p in 1..=20 {
             a.series("w", p, "WATCH");
         }
@@ -570,6 +551,7 @@ mod tests {
         a.series("s", 10, "WATCH");
         a.annotation("s", "WIN", "won");
         a.annotation("s", "OTHER", "ignored");
+        a.flush();
         let v: Value =
             serde_json::from_str(&std::fs::read_to_string(dir.join("s.json")).unwrap()).unwrap();
         assert_eq!(v["series"][0]["z"], "Watch");
@@ -578,6 +560,7 @@ mod tests {
 
         std::fs::write(dir.join("c.json"), "{broken").unwrap();
         a.series("c", 1, "CLAIM");
+        a.flush();
         assert!(std::fs::read_dir(&dir).unwrap().any(|e| {
             e.unwrap()
                 .file_name()
