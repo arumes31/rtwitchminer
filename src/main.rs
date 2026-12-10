@@ -9,7 +9,7 @@ mod pubsub;
 mod streamer;
 mod twitch;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -87,6 +87,21 @@ fn init_logging(
     Ok(guard)
 }
 
+/// Creates a directory that only this user can enter: the token, the logs (with other people's
+/// chat messages) and the point history live in these. On Windows the inherited ACL stays.
+pub fn private_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // not fatal: some mounts (CIFS, other owner) refuse chmod
+        if let Err(e) = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)) {
+            eprintln!("Cannot restrict {} to its owner: {e}", dir.display());
+        }
+    }
+    Ok(())
+}
+
 /// Retries a request three times with growing pauses; a final failure ends startup so the
 /// restart policy tries again, instead of running with missing channels.
 async fn retry<T, F: std::future::Future<Output = Result<T>>>(
@@ -132,7 +147,7 @@ async fn main() -> Result<()> {
     }
     let cfg = Config::load(&path)?;
     let logs_dir = PathBuf::from("logs");
-    std::fs::create_dir_all(&logs_dir)?;
+    private_dir(&logs_dir)?;
     let _guard = init_logging(&cfg, &logs_dir)?;
     info!(
         "rtwitchminer {} starting for {}",

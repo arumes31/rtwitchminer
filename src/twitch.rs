@@ -163,7 +163,7 @@ impl Twitch {
             spade_re: Regex::new(r#""spade_url":"(.*?)""#)?,
         };
 
-        std::fs::create_dir_all(cookies_dir)?;
+        crate::private_dir(cookies_dir)?;
         let file = cookies_dir.join(format!("{}.json", tw.login));
         match load_token(&file) {
             Some(t) => {
@@ -550,21 +550,42 @@ fn load_token(file: &PathBuf) -> Option<String> {
 }
 
 fn save_token(file: &PathBuf, token: &str) -> Result<()> {
-    std::fs::write(
-        file,
-        serde_json::to_string_pretty(&json!({"auth-token": token}))?,
-    )?;
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600); // a new file is never readable by others, not even briefly
+    }
+    let mut f = opts.open(file)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600))?;
+        // a file that already existed keeps its mode: narrow it before the token goes in
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     }
+    f.write_all(serde_json::to_string_pretty(&json!({"auth-token": token}))?.as_bytes())?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn token_file_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let file = std::env::temp_dir().join(format!("rtm-token-{}.json", std::process::id()));
+        std::fs::write(&file, "old").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        save_token(&file, "t").unwrap();
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(load_token(&file).as_deref(), Some("t"));
+        std::fs::remove_file(file).ok();
+    }
 
     #[test]
     fn playlist_last_url_skips_tags() {

@@ -4,7 +4,8 @@
 username = "your-twitch-login"
 claim_drops_startup = false            # claim every claimable drop in the inventory at startup
 priority = ["STREAK", "DROPS", "ORDER"] # ORDER, STREAK, DROPS, SUBSCRIBED, POINTS_ASCENDING, POINTS_DESCENDING
-disable_at_in_nickname = false          # also report chat mentions without the leading @
+disable_at_in_nickname = false          # also report chat mentions without the leading @: matches your
+                                        # name anywhere in a message, even inside other words
 
 streamers = ["examplestreamer"]         # watched in this order (order = priority)
 blacklist = []
@@ -14,14 +15,14 @@ followers_order = "ASC"                 # ASC or DESC by follow date
 [logger]
 save = true                             # write logs/<username>.log, rotated daily
 console_level = "info"                  # error, warn, info, debug, trace
-file_level = "info"
+file_level = "info"                     # debug also writes Twitch API responses (account data) to the log
 # time_zone = "Europe/Berlin"           # tz database name; default UTC
 less = false                            # shorter log lines
 keep_days = 7                           # rotated log files to keep, 0 = all
 
 [analytics]
 enabled = false
-host = "127.0.0.1"
+host = "127.0.0.1"                      # the dashboard has no login: see "Dashboard access" in the README
 port = 5000
 refresh = 5                             # dashboard refresh, minutes
 days_ago = 7                            # default range shown
@@ -37,9 +38,9 @@ days_ago = 7                            # default range shown
 # events = ["BET_WIN", "BET_LOSE"]
 # disable_notification = false
 
-# [webhook]                             # sends ?event_name=...&message=...
+# [webhook]                             # POSTs JSON: {"event_name": "...", "message": "..."}
 # endpoint = "https://example.com/hook"
-# method = "GET"                        # GET or POST
+# method = "POST"                       # GET sends ?event_name=...&message=... (ends up in access logs)
 # events = ["DROP_CLAIM"]
 
 # Defaults for every streamer.

@@ -1,12 +1,12 @@
 <!DOCTYPE html>
-<html lang="en" data-theme="dark">
+<html lang="en" data-theme="dark" data-refresh="{{ refresh }}" data-days-ago="{{ daysAgo }}">
 
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>rtwitchminer</title>
     <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><rect width='16' height='16' rx='4' fill='%238b5cf6'/><path d='M4 11V5l4 3 4-3v6' stroke='white' stroke-width='1.6' fill='none' stroke-linejoin='round'/></svg>">
-    <script>document.documentElement.dataset.theme = localStorage.getItem("theme") || "dark";</script>
+    <script src="assets/theme.js"></script>
     <link href="assets/style.css" rel="stylesheet">
     <script src="assets/apexcharts.min.js"></script>
 </head>
@@ -100,10 +100,6 @@
             </section>
         </main>
     </div>
-    <script>
-        var refresh = parseInt("{{ refresh }}");
-        var daysAgo = parseInt("{{ daysAgo }}");
-    </script>
     <script src="assets/script.js"></script>
 </body>
 

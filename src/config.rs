@@ -318,7 +318,7 @@ pub struct WebhookConfig {
 }
 
 fn default_method() -> String {
-    "GET".into()
+    "POST".into()
 }
 
 fn default_priority() -> Vec<Priority> {
@@ -357,14 +357,20 @@ pub struct Config {
     pub streamer: HashMap<String, StreamerConfig>,
 }
 
+/// A Twitch login. The name becomes part of file paths (logs, cookies, analytics), so nothing
+/// else gets through.
+fn valid_login(name: &str) -> bool {
+    (1..=25).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
 impl Config {
     pub fn load(path: &str) -> Result<Self> {
         let text =
             std::fs::read_to_string(path).with_context(|| format!("reading config {path}"))?;
         let mut cfg: Config =
             toml::from_str(&text).with_context(|| format!("parsing config {path}"))?;
-        if cfg.username.trim().is_empty() || cfg.username == "your-twitch-username" {
-            bail!("set `username` in {path}");
+        if !valid_login(&cfg.username) {
+            bail!("set `username` in {path} to your Twitch login (letters, digits and _)");
         }
         cfg.normalize_overrides()?;
         Ok(cfg)
@@ -395,6 +401,21 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn username_must_be_a_login() {
+        assert!(valid_login("Some_User1"));
+        for bad in [
+            "",
+            "your-twitch-login",
+            "../x",
+            "a/b",
+            "a b",
+            &"a".repeat(26),
+        ] {
+            assert!(!valid_login(bad), "{bad}");
+        }
+    }
 
     #[test]
     fn override_keys_are_case_insensitive() {

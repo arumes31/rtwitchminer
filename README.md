@@ -24,11 +24,12 @@ one small static binary (or a distroless image) in place of a Python runtime.
 mkdir -p rtwitchminer/{cookies,logs,analytics} && cd rtwitchminer
 curl -sSLo config.toml https://raw.githubusercontent.com/arumes31/rtwitchminer/main/config.example.toml
 # edit config.toml: username, streamers, and set [analytics] enabled = true, host = "0.0.0.0"
+# (0.0.0.0 is inside the container; -p 127.0.0.1:... below keeps the dashboard on this machine)
 sudo chown -R 65532:65532 cookies logs analytics   # the image runs as an unprivileged user
 docker run -it --name rtwitchminer \
   -v "$PWD/config.toml:/data/config.toml:ro" \
   -v "$PWD/cookies:/data/cookies" -v "$PWD/logs:/data/logs" -v "$PWD/analytics:/data/analytics" \
-  -p 5000:5000 ghcr.io/arumes31/rtwitchminer:latest
+  -p 127.0.0.1:5000:5000 ghcr.io/arumes31/rtwitchminer:latest
 ```
 
 On the first start the log shows a code: open <https://www.twitch.tv/activate>, enter it, and the token
@@ -41,13 +42,34 @@ services:
   miner:
     image: ghcr.io/arumes31/rtwitchminer:latest
     restart: unless-stopped
-    ports: ["5000:5000"]
+    ports: ["127.0.0.1:5000:5000"]
     volumes:
       - ./config.toml:/data/config.toml:ro
       - ./cookies:/data/cookies
       - ./logs:/data/logs
       - ./analytics:/data/analytics
 ```
+
+## Dashboard access
+
+The dashboard has **no login and no TLS**. Whoever can reach its port can read your point history, the
+channels you watch, prediction titles and the log, which contains chat messages other people wrote. Keep
+it on loopback (the default `host = "127.0.0.1"`, or `-p 127.0.0.1:5000:5000` with Docker). To reach it
+from elsewhere, use an SSH tunnel or put a reverse proxy with authentication and TLS in front; do not
+publish the port directly.
+
+Requests are rate limited (100 per 10 seconds, for all clients together), and responses carry a
+Content-Security-Policy, `X-Frame-Options: DENY`, `nosniff` and `Referrer-Policy: no-referrer`.
+
+## Data on disk
+
+- `cookies/<user>.json` holds your Twitch OAuth token: anyone with that file can act as your account.
+  It is written with mode `0600`. Keep it out of backups you do not control.
+- `logs/` contains chat mentions written by other people; `analytics/<user>/` your point history.
+  `keep_days` (default 7) limits the logs; deleting these folders deletes the data.
+- On Linux and macOS the miner sets `cookies/`, `logs/` and `analytics/<user>/` to mode `0700`, so
+  other local users cannot read them. On Windows nothing is changed: the folders inherit the ACL of
+  their parent, so run the miner from a folder only your account can read (such as your profile).
 
 ## Binary
 
@@ -84,7 +106,9 @@ overrides single channels.
   filters such as Pi-hole, AdGuard or NextDNS often block that host. Allow it, or give the container its
   own resolver (`dns: [1.1.1.1]` in compose).
 - **`ERR_BADAUTH`**: the saved token expired. Delete `cookies/<user>.json` and log in again.
-- **Log size**: keep `file_level = "info"`. `debug` writes every GraphQL response.
+- **Log level**: keep `file_level = "info"`. `debug` writes every GraphQL response (up to 2000 characters
+  each), which is large and includes account data and stream playback tokens; the dashboard shows the
+  log to everyone who can open it.
 
 ## How it works
 
@@ -104,6 +128,10 @@ chat over WebSocket, as the upstream project does.
 - Discord messages are sent one at a time and retried after a rate limit; a PubSub `RECONNECT` reconnects within seconds.
 - Prediction refunds are netted out of the REFUND history correctly (upstream undid 0 points).
 - The dashboard's `/json` endpoint takes `from`/`to` in epoch milliseconds; upstream's `startDate`/`endDate` are gone.
+- The generic webhook sends `POST` with a JSON body (`event_name`, `message`) by default; upstream's
+  query-string format needs `method = "GET"`. A `POST` no longer carries the query string.
+- Chat mention notifications are limited to 5 per minute (every mention is still logged).
+- `username` must be a Twitch login (letters, digits, `_`).
 - Not ported: Matrix, Pushover and Gotify notifications, and the browser cookie login fallback.
 
 ## License
@@ -111,4 +139,5 @@ chat over WebSocket, as the upstream project does.
 GPL-3.0-or-later, like the project it is ported from. Credit to
 [Tkd-Alex](https://github.com/Tkd-Alex/Twitch-Channel-Points-Miner-v2) and
 [rdavydov](https://github.com/rdavydov/Twitch-Channel-Points-Miner-v2).
-Vendored dashboard library: ApexCharts (MIT).
+Vendored dashboard library: ApexCharts 3.42.0 (MIT), in `assets/vendor/`; it is not covered by Dependabot,
+so update it by hand.

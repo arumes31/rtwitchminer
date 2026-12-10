@@ -9,7 +9,10 @@ const store = {
 const fmt = new Intl.NumberFormat();
 const compact = new Intl.NumberFormat(undefined, { notation: "compact", maximumFractionDigits: 1 });
 const DAY = 86400000;
-const REFRESH_MS = refresh > 0 ? refresh : 300000;
+const { refresh, daysAgo } = document.documentElement.dataset;
+// the tooltip is built as an HTML string: text from the analytics file must not become markup
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+const REFRESH_MS = refresh > 0 ? Number(refresh) : 300000;
 
 const state = {
     streamers: [],
@@ -71,7 +74,7 @@ const chart = new ApexCharts($("chart"), {
             const when = new Date(p.x).toLocaleString();
             return `<div class="apexcharts-tooltip-title">${when}</div>
                 <div style="padding:6px 10px"><b>${fmt.format(p.y)}</b> points<br>
-                <span style="opacity:.75">${p.z || ""}</span></div>`;
+                <span style="opacity:.75">${esc(p.z || "")}</span></div>`;
         },
     },
     noData: { text: "Loading…" },
