@@ -15,6 +15,33 @@ pub struct Notifier {
     /// Discord allows about 5 messages per 2 s per webhook: send one at a time. Holds the end
     /// of a cooldown that the last message ran into.
     discord_queue: Arc<tokio::sync::Mutex<Option<tokio::time::Instant>>>,
+    mentions: Limiter,
+}
+
+/// Allows `max` calls per `window`, then refuses until the window is over.
+pub struct Limiter {
+    max: u32,
+    window: Duration,
+    state: std::sync::Mutex<(std::time::Instant, u32)>,
+}
+
+impl Limiter {
+    pub fn new(max: u32, window: Duration) -> Self {
+        Self {
+            max,
+            window,
+            state: std::sync::Mutex::new((std::time::Instant::now(), 0)),
+        }
+    }
+
+    pub fn allow(&self) -> bool {
+        let mut s = self.state.lock().unwrap();
+        if s.0.elapsed() >= self.window {
+            *s = (std::time::Instant::now(), 0);
+        }
+        s.1 = s.1.saturating_add(1);
+        s.1 <= self.max
+    }
 }
 
 fn emoji(e: Event) -> &'static str {
@@ -48,6 +75,7 @@ impl Notifier {
             telegram: cfg.telegram.clone(),
             webhook: cfg.webhook.clone(),
             discord_queue: Arc::default(),
+            mentions: Limiter::new(5, Duration::from_secs(60)),
         }
     }
 
@@ -58,6 +86,10 @@ impl Notifier {
     }
 
     pub fn send(&self, event: Event, msg: &str) {
+        // any viewer can trigger these: the log keeps every mention, the targets get 5 a minute
+        if event == Event::ChatMention && !self.mentions.allow() {
+            return;
+        }
         let text = format!("{} {msg}", emoji(event));
         if let Some(d) = self.discord.as_ref().filter(|d| d.events.contains(&event)) {
             let req = self
@@ -94,13 +126,18 @@ impl Notifier {
             spawn(req, "Telegram");
         }
         if let Some(w) = self.webhook.as_ref().filter(|w| w.events.contains(&event)) {
-            let q = [("event_name", event.name()), ("message", msg)];
-            let req = if w.method.eq_ignore_ascii_case("post") {
-                self.http.post(&w.endpoint)
+            // a body stays out of proxy and access logs; a query string does not
+            let req = if w.method.eq_ignore_ascii_case("get") {
+                self.http
+                    .get(&w.endpoint)
+                    .query(&[("event_name", event.name()), ("message", msg)])
             } else {
-                self.http.get(&w.endpoint)
+                self.http.post(&w.endpoint).json(&serde_json::json!({
+                    "event_name": event.name(),
+                    "message": msg,
+                }))
             };
-            spawn(req.query(&q), "Webhook");
+            spawn(req, "Webhook");
         }
     }
 }
@@ -162,6 +199,15 @@ fn spawn(req: reqwest::RequestBuilder, name: &'static str) {
 mod tests {
     use super::*;
     use reqwest::header::{HeaderMap, HeaderValue, RETRY_AFTER};
+
+    #[test]
+    fn limiter_refuses_past_max_and_recovers() {
+        let l = Limiter::new(2, Duration::from_millis(40));
+        assert!(l.allow() && l.allow());
+        assert!(!l.allow());
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(l.allow());
+    }
 
     #[test]
     fn retry_after_parses_and_caps() {

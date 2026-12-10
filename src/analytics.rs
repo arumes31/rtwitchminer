@@ -9,8 +9,9 @@ use std::time::SystemTime;
 
 use anyhow::Result;
 use axum::Router;
-use axum::extract::{Path as UrlPath, Query, State};
-use axum::http::{StatusCode, header};
+use axum::extract::{Path as UrlPath, Query, Request, State};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::middleware::Next;
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use jiff::Timestamp;
@@ -113,7 +114,7 @@ impl Analytics {
     /// Also starts the writer thread, which keeps file writes off the async threads and in
     /// order; timestamps are taken when an event is recorded, not when it is written.
     pub fn new(dir: PathBuf) -> Result<Self> {
-        std::fs::create_dir_all(&dir)?;
+        crate::private_dir(&dir)?;
         let (tx, rx) = std::sync::mpsc::channel::<Job>();
         let d = dir.clone();
         std::thread::spawn(move || writer(d, rx));
@@ -283,6 +284,32 @@ struct Web {
     log_prefix: String,
     refresh_ms: u64,
     days_ago: u64,
+    /// shortcut: one budget for all clients (a single-user dashboard), so a flood can lock the
+    /// owner out of the dashboard but cannot load the miner; go per-IP if it is ever shared.
+    limiter: crate::notify::Limiter,
+}
+
+/// ApexCharts sets inline styles, hence `unsafe-inline` for styles only; the favicon is a data URI.
+const CSP: &str = "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; \
+    frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+
+/// Rate limit, and security headers on every response. No HSTS: the dashboard speaks plain HTTP.
+async fn guard(State(w): State<Arc<Web>>, req: Request, next: Next) -> Response {
+    let mut res = if w.limiter.allow() {
+        next.run(req).await
+    } else {
+        StatusCode::TOO_MANY_REQUESTS.into_response()
+    };
+    for (name, value) in [
+        (header::CONTENT_SECURITY_POLICY, CSP),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        (header::X_FRAME_OPTIONS, "DENY"),
+        (header::REFERRER_POLICY, "no-referrer"),
+    ] {
+        res.headers_mut()
+            .insert(name, HeaderValue::from_static(value));
+    }
+    res
 }
 
 const CHARTS_HTML: &str = include_str!("../assets/charts.html");
@@ -290,6 +317,7 @@ const CHARTS_HTML: &str = include_str!("../assets/charts.html");
 fn asset(name: &str) -> Option<(&'static str, &'static [u8])> {
     Some(match name {
         "script.js" => ("text/javascript", include_bytes!("../assets/script.js")),
+        "theme.js" => ("text/javascript", include_bytes!("../assets/theme.js")),
         "style.css" => ("text/css", include_bytes!("../assets/style.css")),
         "apexcharts.min.js" => (
             "text/javascript",
@@ -314,6 +342,7 @@ pub async fn serve(
         log_prefix,
         refresh_ms: refresh_min * 60_000,
         days_ago: days_ago.min(365 * 15),
+        limiter: crate::notify::Limiter::new(100, std::time::Duration::from_secs(10)),
     });
     let app = Router::new()
         .route("/", get(index))
@@ -321,6 +350,7 @@ pub async fn serve(
         .route("/streamers", get(streamers))
         .route("/json/{streamer}", get(streamer_json))
         .route("/log", get(log_tail))
+        .layer(axum::middleware::from_fn_with_state(state.clone(), guard))
         .with_state(state);
     let listener = tokio::net::TcpListener::bind((host, port)).await?;
     info!("Analytics running on http://{host}:{port}/");
@@ -332,7 +362,9 @@ async fn index(State(w): State<Arc<Web>>) -> Html<String> {
     Html(
         CHARTS_HTML
             .replace("{{ refresh }}", &w.refresh_ms.to_string())
-            .replace("{{ daysAgo }}", &w.days_ago.to_string()),
+            .replace("{{ daysAgo }}", &w.days_ago.to_string())
+            // assets are cached for a day: a new release must not run with the old script
+            .replace("{{ version }}", env!("CARGO_PKG_VERSION")),
     )
 }
 
@@ -403,15 +435,16 @@ async fn streamer_json(
         let text = std::fs::read_to_string(&path)
             .map_err(|_| (StatusCode::NOT_FOUND, format!("File '{name}' not found.")))?;
         let data: Value = serde_json::from_str(&text).map_err(|e| {
+            warn!("Error decoding JSON in file '{name}': {e}");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Error decoding JSON in file '{name}': {e}"),
+                "The analytics file is not valid JSON.".to_string(),
             )
         })?;
         Ok(filter_data(data, r.from, r.to))
     })
     .await
-    .unwrap_or_else(|e| Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())));
+    .unwrap_or_else(|_| Err((StatusCode::INTERNAL_SERVER_ERROR, "internal error".into())));
     match res {
         Ok(v) => axum::Json(v).into_response(),
         Err((code, msg)) => (code, axum::Json(json!({"error": msg}))).into_response(),
@@ -449,7 +482,7 @@ async fn log_tail(State(w): State<Arc<Web>>, Query(q): Query<LogQuery>) -> Respo
         };
         f.seek(SeekFrom::Start(from))?;
         let mut buf = Vec::new();
-        f.take(4 * 1024 * 1024).read_to_end(&mut buf)?;
+        f.take(1024 * 1024).read_to_end(&mut buf)?;
         // end on a line boundary, so no line or multi-byte character is split between polls
         if let Some(p) = buf.iter().rposition(|&b| b == b'\n') {
             buf.truncate(p + 1);
