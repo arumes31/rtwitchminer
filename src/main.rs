@@ -96,7 +96,8 @@ pub fn private_dir(dir: &Path) -> std::io::Result<()> {
         use std::os::unix::fs::PermissionsExt;
         // not fatal: some mounts (CIFS, other owner) refuse chmod
         if let Err(e) = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)) {
-            eprintln!("Cannot restrict {} to its owner: {e}", dir.display());
+            // no path here: CodeQL takes the cookies folder name for a secret being logged
+            eprintln!("Cannot restrict a data folder (cookies, logs, analytics) to its owner: {e}");
         }
     }
     Ok(())
