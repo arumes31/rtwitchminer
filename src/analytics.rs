@@ -362,7 +362,9 @@ async fn index(State(w): State<Arc<Web>>) -> Html<String> {
     Html(
         CHARTS_HTML
             .replace("{{ refresh }}", &w.refresh_ms.to_string())
-            .replace("{{ daysAgo }}", &w.days_ago.to_string()),
+            .replace("{{ daysAgo }}", &w.days_ago.to_string())
+            // assets are cached for a day: a new release must not run with the old script
+            .replace("{{ version }}", env!("CARGO_PKG_VERSION")),
     )
 }
 

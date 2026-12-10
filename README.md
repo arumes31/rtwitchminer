@@ -67,8 +67,10 @@ Content-Security-Policy, `X-Frame-Options: DENY`, `nosniff` and `Referrer-Policy
   It is written with mode `0600`. Keep it out of backups you do not control.
 - `logs/` contains chat mentions written by other people; `analytics/<user>/` your point history.
   `keep_days` (default 7) limits the logs; deleting these folders deletes the data.
-- On Linux and macOS the miner sets `cookies/`, `logs/` and `analytics/<user>/` to mode `0700`, so
-  other local users cannot read them. On Windows nothing is changed: the folders inherit the ACL of
+- On Linux and macOS the miner tries to set `cookies/`, `logs/` and `analytics/<user>/` to mode `0700`,
+  so other local users cannot read them. Some mounts refuse that: the miner then prints
+  `Cannot restrict a data folder ...` at startup and keeps running, and you have to restrict access
+  with the mount's own permissions or ACLs. On Windows nothing is changed: the folders inherit the ACL of
   their parent, so run the miner from a folder only your account can read (such as your profile).
 
 ## Binary
