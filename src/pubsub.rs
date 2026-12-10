@@ -366,6 +366,10 @@ fn prediction_channel(m: &Arc<Miner>, i: usize, kind: &str, d: &Value, timestamp
             if !online || start_after <= 0.0 {
                 return;
             }
+            // from_secs_f64 panics on a window Twitch sends too large to be a duration
+            let Ok(wait) = Duration::try_from_secs_f64(start_after) else {
+                return;
+            };
             if points <= minimum {
                 m.event(Event::BetFilters, &format!("{desc} have only {points} channel points and the minimum for bet is: {minimum}"));
                 return;
@@ -388,7 +392,7 @@ fn prediction_channel(m: &Arc<Miner>, i: usize, kind: &str, d: &Value, timestamp
             );
             let m = m.clone();
             tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_secs_f64(start_after)).await;
+                tokio::time::sleep(wait).await;
                 m.make_prediction(event_id).await;
             });
         }

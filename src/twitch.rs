@@ -226,7 +226,8 @@ impl Twitch {
             .await?;
         let user_code = r["user_code"]
             .as_str()
-            .ok_or_else(|| anyhow!("no user_code in {r}"))?;
+            // the response is not printed: it can hold the device code
+            .ok_or_else(|| anyhow!("no user_code in the device login response"))?;
         let device_code = r["device_code"].as_str().unwrap_or_default().to_string();
         let interval = r["interval"].as_u64().unwrap_or(5);
         let expires = r["expires_in"].as_u64().unwrap_or(1800);
@@ -254,7 +255,8 @@ impl Twitch {
             if let Some(t) = v["access_token"].as_str() {
                 return Ok(t.to_string());
             }
-            bail!("unexpected token response: {v}");
+            // the response is not printed: it can hold tokens
+            bail!("token response without access_token");
         }
         bail!("login code expired, restart to try again")
     }
@@ -375,11 +377,13 @@ impl Twitch {
                 .await?
                 .text()
                 .await?;
+            // the watch event carries the user id: never send it over plain HTTP
             let spade = self
                 .spade_re
                 .captures(&js)
-                .ok_or_else(|| anyhow!("no spade_url in settings js"))?[1]
-                .to_string();
+                .map(|c| c[1].to_string())
+                .filter(|u| u.starts_with("https://"))
+                .ok_or_else(|| anyhow!("no https spade_url in settings js"))?;
             anyhow::Ok(spade)
         }
         .await;
