@@ -1,6 +1,6 @@
 //! Prediction maths, ported from upstream Bet.py.
 
-use rand::Rng;
+use rand::RngExt;
 use serde_json::Value;
 
 use crate::config::{BetSettings, Condition, OutcomeKey, Strategy};

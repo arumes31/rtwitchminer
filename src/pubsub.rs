@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
 use jiff::Timestamp;
-use rand::Rng;
+use rand::RngExt;
 use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, error, info};
