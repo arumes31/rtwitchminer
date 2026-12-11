@@ -142,6 +142,8 @@ impl Twitch {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(20))
             .gzip(true)
+            // also refuses a redirect from https to http
+            .https_only(true)
             .build()?;
         let mut tw = Twitch {
             http,
@@ -529,12 +531,12 @@ fn cached(c: &Mutex<Cached>) -> Option<Option<String>> {
     hold.then(|| (!c.value.is_empty()).then(|| c.value.clone()))
 }
 
-/// The last line of a playlist that is an http(s) URL (the lowest quality / newest segment).
+/// The last line of a playlist that is an https URL (the lowest quality / newest segment).
 fn last_url(playlist: &str) -> Option<String> {
     playlist
         .lines()
         .map(str::trim)
-        .rfind(|l| l.starts_with("http://") || l.starts_with("https://"))
+        .rfind(|l| l.starts_with("https://"))
         .map(String::from)
 }
 
@@ -595,7 +597,7 @@ mod tests {
     fn playlist_last_url_skips_tags() {
         let p = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nhttps://a/high.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=2\nhttps://a/low.m3u8\n";
         assert_eq!(last_url(p).as_deref(), Some("https://a/low.m3u8"));
-        assert_eq!(last_url("#EXTM3U\n"), None);
+        assert_eq!(last_url("#EXTM3U\nhttp://a/plain.m3u8\n"), None);
     }
 
     #[test]

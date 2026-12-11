@@ -123,8 +123,9 @@ What the dashboard does on its own:
 ### Data on disk
 
 - `cookies/<user>.json` holds your Twitch OAuth token: anyone with that file can act as your account.
-  It is written with mode `0600`. Keep it out of backups you do not control. Deleting the file logs the
-  miner out but does not cancel the token; to cancel it, disconnect the app under
+  It is written with mode `0600`. Keep it out of backups you do not control. To log out, stop the
+  miner and delete the file (a running miner keeps the token in memory). That does not cancel the
+  token; to cancel it, disconnect the app under
   [Twitch settings → Connections](https://www.twitch.tv/settings/connections).
 - `config.toml` holds your Discord webhook URL, Telegram bot token and webhook endpoint if you use
   them. Keep it readable by you only (`chmod 600`).
