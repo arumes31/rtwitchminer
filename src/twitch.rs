@@ -5,7 +5,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
-use rand::Rng;
+use rand::RngExt;
 use rand::distr::Alphanumeric;
 use regex::Regex;
 use serde_json::{Value, json};
