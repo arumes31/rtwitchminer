@@ -282,6 +282,8 @@ struct Web {
     analytics: Arc<Analytics>,
     logs_dir: PathBuf,
     log_prefix: String,
+    /// Host names the dashboard answers to, besides IP addresses and `localhost`.
+    hosts: Vec<String>,
     refresh_ms: u64,
     days_ago: u64,
     /// shortcut: one budget for all clients (a single-user dashboard), so a flood can lock the
@@ -293,9 +295,35 @@ struct Web {
 const CSP: &str = "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; \
     frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 
-/// Rate limit, and security headers on every response. No HSTS: the dashboard speaks plain HTTP.
+/// True when the `Host` header names this dashboard. Without the check, a web page could point
+/// its own domain at 127.0.0.1 (DNS rebinding) and read the dashboard through a visitor's
+/// browser. An IP address or `localhost` cannot be rebound; other names must be configured.
+fn host_allowed(host: &str, extra: &[String]) -> bool {
+    // drop the port; IPv6 comes as `[::1]:5000`
+    let name = match host.strip_prefix('[') {
+        Some(rest) => rest.split(']').next().unwrap_or_default(),
+        None => host.rsplit_once(':').map_or(host, |(h, _)| h),
+    };
+    name.parse::<std::net::IpAddr>().is_ok()
+        || name.eq_ignore_ascii_case("localhost")
+        || extra.iter().any(|h| h.eq_ignore_ascii_case(name))
+}
+
+/// Host check, rate limit, and security headers on every response. No HSTS: the dashboard
+/// speaks plain HTTP.
 async fn guard(State(w): State<Arc<Web>>, req: Request, next: Next) -> Response {
-    let mut res = if w.limiter.allow() {
+    let host = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    let mut res = if !host_allowed(host, &w.hosts) {
+        (
+            StatusCode::FORBIDDEN,
+            "This host name is not allowed. Add it to allowed_hosts under [analytics] in config.toml.",
+        )
+            .into_response()
+    } else if w.limiter.allow() {
         next.run(req).await
     } else {
         StatusCode::TOO_MANY_REQUESTS.into_response()
@@ -329,19 +357,19 @@ fn asset(name: &str) -> Option<(&'static str, &'static [u8])> {
 
 pub async fn serve(
     analytics: Arc<Analytics>,
-    host: &str,
-    port: u16,
-    refresh_min: u64,
-    days_ago: u64,
+    cfg: crate::config::AnalyticsConfig,
     logs_dir: PathBuf,
-    log_prefix: String,
+    username: &str,
 ) -> Result<()> {
+    let (host, port) = (cfg.host.as_str(), cfg.port);
     let state = Arc::new(Web {
         analytics,
         logs_dir,
-        log_prefix,
-        refresh_ms: refresh_min * 60_000,
-        days_ago: days_ago.min(365 * 15),
+        // with the dot, so `bob` does not also match the log files of `bobby`
+        log_prefix: format!("{username}."),
+        hosts: cfg.allowed_hosts,
+        refresh_ms: cfg.refresh.saturating_mul(60_000),
+        days_ago: cfg.days_ago.min(365 * 15),
         limiter: crate::notify::Limiter::new(100, std::time::Duration::from_secs(10)),
     });
     let app = Router::new()
@@ -354,6 +382,12 @@ pub async fn serve(
         .with_state(state);
     let listener = tokio::net::TcpListener::bind((host, port)).await?;
     info!("Analytics running on http://{host}:{port}/");
+    if !matches!(host, "127.0.0.1" | "::1" | "localhost") {
+        warn!(
+            "The dashboard has no login: whoever can reach {host}:{port} can read your point \
+             history and log. Keep that port off networks you do not trust."
+        );
+    }
     axum::serve(listener, app).await?;
     Ok(())
 }
@@ -602,5 +636,28 @@ mod tests {
         }));
         assert!(!valid_name("../x.json"));
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn host_header_must_name_the_dashboard() {
+        let extra = ["miner.example.com".to_string()];
+        for ok in [
+            "127.0.0.1:5000",
+            "localhost:5000",
+            "LOCALHOST",
+            "192.168.1.20",
+            "[::1]:5000",
+            "Miner.Example.com:443",
+        ] {
+            assert!(host_allowed(ok, &extra), "{ok}");
+        }
+        for bad in [
+            "",
+            "evil.example:5000",
+            "127.0.0.1.evil.example",
+            "localhost.evil.example",
+        ] {
+            assert!(!host_allowed(bad, &extra), "{bad}");
+        }
     }
 }

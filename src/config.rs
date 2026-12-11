@@ -170,6 +170,35 @@ pub struct BetConfig {
     pub delay_mode: Option<DelayMode>,
 }
 
+impl BetConfig {
+    /// Rejects numbers the bet maths cannot work with; `nan` and `inf` are valid TOML.
+    fn check(&self, at: &str) -> Result<()> {
+        for (name, v) in [
+            ("percentage", self.percentage),
+            ("percentage_gap", self.percentage_gap),
+        ] {
+            if v.is_some_and(|v| !(0.0..=100.0).contains(&v)) {
+                bail!("{at}: {name} must be between 0 and 100");
+            }
+        }
+        for (name, v) in [
+            ("max_points", self.max_points),
+            ("minimum_points", self.minimum_points),
+        ] {
+            if v.is_some_and(|v| v < 0) {
+                bail!("{at}: {name} must not be negative");
+            }
+        }
+        if self.delay.is_some_and(|v| !v.is_finite() || v < 0.0) {
+            bail!("{at}: delay must be 0 or more");
+        }
+        if self.filter_condition.is_some_and(|f| !f.value.is_finite()) {
+            bail!("{at}: filter_condition value must be a number");
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StreamerConfig {
@@ -277,6 +306,8 @@ pub struct AnalyticsConfig {
     /// Dashboard refresh in minutes.
     pub refresh: u64,
     pub days_ago: u64,
+    /// Host names the dashboard may be opened under, besides IP addresses and `localhost`.
+    pub allowed_hosts: Vec<String>,
 }
 
 impl Default for AnalyticsConfig {
@@ -287,6 +318,7 @@ impl Default for AnalyticsConfig {
             port: 5000,
             refresh: 5,
             days_ago: 7,
+            allowed_hosts: Vec::new(),
         }
     }
 }
@@ -359,7 +391,7 @@ pub struct Config {
 
 /// A Twitch login. The name becomes part of file paths (logs, cookies, analytics), so nothing
 /// else gets through.
-fn valid_login(name: &str) -> bool {
+pub fn valid_login(name: &str) -> bool {
     (1..=25).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
@@ -373,6 +405,10 @@ impl Config {
             bail!("set `username` in {path} to your Twitch login (letters, digits and _)");
         }
         cfg.normalize_overrides()?;
+        cfg.streamer_settings.bet.check("[streamer_settings.bet]")?;
+        for (login, s) in &cfg.streamer {
+            s.bet.check(&format!("[streamer.{login}.bet]"))?;
+        }
         Ok(cfg)
     }
 
@@ -401,6 +437,23 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bet_numbers_are_checked() {
+        let bet = |toml: &str| toml::from_str::<BetConfig>(toml).unwrap().check("bet");
+        assert!(bet("percentage = 5\ndelay = 6\nmax_points = 50000").is_ok());
+        for bad in [
+            "percentage = 500",
+            "percentage = nan",
+            "percentage_gap = -1",
+            "max_points = -1",
+            "delay = inf",
+            "delay = nan",
+            "delay = -2",
+        ] {
+            assert!(bet(bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn username_must_be_a_login() {

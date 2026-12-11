@@ -1,0 +1,62 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="470" viewBox="0 0 1200 470" role="img" aria-labelledby="arch-title arch-desc">
+  <title id="arch-title">rtwitchminer architecture</title>
+  <desc id="arch-desc">The miner talks to four Twitch services: the GraphQL API, PubSub over WebSocket, chat over WebSocket and the watch event endpoint. It writes point history and logs to disk, serves a dashboard on loopback and sends notifications to Discord, Telegram or a webhook.</desc>
+  <style>
+    .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .flow { stroke-dasharray: 6 8; animation: arch-flow 1.2s linear infinite; }
+    @keyframes arch-flow { to { stroke-dashoffset: -14; } }
+    @media (prefers-reduced-motion: reduce) { .flow { animation: none; } }
+  </style>
+  <rect width="1200" height="470" rx="24" fill="#0e0f13"/>
+
+  <g class="mono" font-size="18" fill="#8a90a0" letter-spacing="2">
+    <text x="48" y="52">TWITCH</text>
+    <text x="456" y="52">RTWITCHMINER</text>
+    <text x="864" y="52">YOUR MACHINE</text>
+  </g>
+
+  <g id="arch-links" fill="none" stroke="#8b5cf6" stroke-width="2.5">
+    <path class="flow" d="M336 116H456"/><path class="flow" d="M336 206H456"/><path class="flow" d="M336 296H456"/><path class="flow" d="M336 386H456"/>
+    <path class="flow" d="M744 116H864"/><path class="flow" d="M744 206H864"/><path class="flow" d="M744 296H864"/><path class="flow" d="M744 386H864"/>
+  </g>
+
+  <g id="arch-twitch" class="sans">
+    <g fill="#16181d" stroke="#262a33" stroke-width="1.5">
+      <rect x="48" y="78" width="288" height="76" rx="12"/><rect x="48" y="168" width="288" height="76" rx="12"/>
+      <rect x="48" y="258" width="288" height="76" rx="12"/><rect x="48" y="348" width="288" height="76" rx="12"/>
+    </g>
+    <g font-size="22" font-weight="600" fill="#e7e9ee">
+      <text x="68" y="111">GraphQL API</text><text x="68" y="201">PubSub</text><text x="68" y="291">Chat</text><text x="68" y="381">Watch events</text>
+    </g>
+    <g font-size="18" fill="#8a90a0">
+      <text x="68" y="138">points, bets, drops, raids</text><text x="68" y="228">live events, WebSocket</text>
+      <text x="68" y="318">IRC over WebSocket</text><text x="68" y="408">one per minute watched</text>
+    </g>
+  </g>
+
+  <g id="arch-miner">
+    <rect x="456" y="70" width="288" height="362" rx="16" fill="#8b5cf6" fill-opacity=".14" stroke="#8b5cf6" stroke-width="1.5"/>
+    <g class="mono" font-size="21" font-weight="600" fill="#e7e9ee">
+      <text x="478" y="111">twitch.rs</text><text x="478" y="201">pubsub.rs</text><text x="478" y="291">chat.rs</text><text x="478" y="381">miner.rs</text>
+    </g>
+    <g class="sans" font-size="18" fill="#8a90a0">
+      <text x="478" y="138">login, API client</text><text x="478" y="228">points, predictions</text>
+      <text x="478" y="318">presence, mentions</text><text x="478" y="408">watch loop, bets, drops</text>
+    </g>
+  </g>
+
+  <g id="arch-local" class="sans">
+    <g fill="#16181d" stroke="#262a33" stroke-width="1.5">
+      <rect x="864" y="78" width="288" height="76" rx="12"/><rect x="864" y="168" width="288" height="76" rx="12"/>
+      <rect x="864" y="258" width="288" height="76" rx="12"/><rect x="864" y="348" width="288" height="76" rx="12"/>
+    </g>
+    <g font-size="22" font-weight="600" fill="#e7e9ee">
+      <text x="884" y="111">Token</text><text x="884" y="201">Point history, logs</text><text x="884" y="291">Dashboard</text><text x="884" y="381">Notifications</text>
+    </g>
+    <g font-size="18" fill="#8a90a0">
+      <text x="884" y="138">cookies/, mode 0600</text><text x="884" y="228">analytics/ and logs/</text>
+      <text x="884" y="318">127.0.0.1:5000, no CDN</text><text x="884" y="408">Discord, Telegram, webhook</text>
+    </g>
+  </g>
+</svg>

@@ -142,6 +142,8 @@ impl Twitch {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(20))
             .gzip(true)
+            // also refuses a redirect from https to http
+            .https_only(true)
             .build()?;
         let mut tw = Twitch {
             http,
@@ -226,7 +228,8 @@ impl Twitch {
             .await?;
         let user_code = r["user_code"]
             .as_str()
-            .ok_or_else(|| anyhow!("no user_code in {r}"))?;
+            // the response is not printed: it can hold the device code
+            .ok_or_else(|| anyhow!("no user_code in the device login response"))?;
         let device_code = r["device_code"].as_str().unwrap_or_default().to_string();
         let interval = r["interval"].as_u64().unwrap_or(5);
         let expires = r["expires_in"].as_u64().unwrap_or(1800);
@@ -254,7 +257,8 @@ impl Twitch {
             if let Some(t) = v["access_token"].as_str() {
                 return Ok(t.to_string());
             }
-            bail!("unexpected token response: {v}");
+            // the response is not printed: it can hold tokens
+            bail!("token response without access_token");
         }
         bail!("login code expired, restart to try again")
     }
@@ -375,11 +379,13 @@ impl Twitch {
                 .await?
                 .text()
                 .await?;
+            // the watch event carries the user id: never send it over plain HTTP
             let spade = self
                 .spade_re
                 .captures(&js)
-                .ok_or_else(|| anyhow!("no spade_url in settings js"))?[1]
-                .to_string();
+                .map(|c| c[1].to_string())
+                .filter(|u| u.starts_with("https://"))
+                .ok_or_else(|| anyhow!("no https spade_url in settings js"))?;
             anyhow::Ok(spade)
         }
         .await;
@@ -525,12 +531,12 @@ fn cached(c: &Mutex<Cached>) -> Option<Option<String>> {
     hold.then(|| (!c.value.is_empty()).then(|| c.value.clone()))
 }
 
-/// The last line of a playlist that is an http(s) URL (the lowest quality / newest segment).
+/// The last line of a playlist that is an https URL (the lowest quality / newest segment).
 fn last_url(playlist: &str) -> Option<String> {
     playlist
         .lines()
         .map(str::trim)
-        .rfind(|l| l.starts_with("http://") || l.starts_with("https://"))
+        .rfind(|l| l.starts_with("https://"))
         .map(String::from)
 }
 
@@ -591,7 +597,7 @@ mod tests {
     fn playlist_last_url_skips_tags() {
         let p = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nhttps://a/high.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=2\nhttps://a/low.m3u8\n";
         assert_eq!(last_url(p).as_deref(), Some("https://a/low.m3u8"));
-        assert_eq!(last_url("#EXTM3U\n"), None);
+        assert_eq!(last_url("#EXTM3U\nhttp://a/plain.m3u8\n"), None);
     }
 
     #[test]

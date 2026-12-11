@@ -170,19 +170,9 @@ async fn main() -> Result<()> {
     // dashboard first, so it is up during the slow streamer load
     if let Some(a) = analytics.clone() {
         let c = cfg.analytics.clone();
-        let prefix = cfg.username.clone();
+        let user = cfg.username.clone();
         tokio::spawn(async move {
-            if let Err(e) = analytics::serve(
-                a,
-                &c.host,
-                c.port,
-                c.refresh,
-                c.days_ago,
-                PathBuf::from("logs"),
-                prefix,
-            )
-            .await
-            {
+            if let Err(e) = analytics::serve(a, c, PathBuf::from("logs"), &user).await {
                 error!("Analytics server stopped: {e:#}");
             }
         });
@@ -192,7 +182,10 @@ async fn main() -> Result<()> {
     let mut logins: Vec<String> = Vec::new();
     let mut push = |l: String| {
         let l = l.trim().to_lowercase();
-        if !l.is_empty()
+        // the login goes into file names, URLs and IRC lines
+        if !l.is_empty() && !config::valid_login(&l) {
+            info!("Skipping {l:?}: not a Twitch login");
+        } else if !l.is_empty()
             && !cfg.blacklist.iter().any(|b| b.eq_ignore_ascii_case(&l))
             && !logins.contains(&l)
         {
