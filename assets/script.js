@@ -207,9 +207,15 @@ async function loadData() {
     }
     $("title").textContent = displayName(name);
     const { start, end } = range();
-    // local day bounds, so "today" ends at the user's midnight, not UTC's
-    const q = new URLSearchParams({ to: new Date(`${end}T23:59:59.999`).getTime() });
-    if (start) q.set("from", new Date(`${start}T00:00:00`).getTime());
+    const q = new URLSearchParams();
+    if (state.days > 0) {
+        // a preset is the last N × 24 h up to now, worked out by the server on every load
+        q.set("days", state.days);
+    } else if (state.days < 0) {
+        // custom dates: local day bounds, so a day ends at the user's midnight, not UTC's
+        q.set("to", new Date(`${end}T23:59:59.999`).getTime());
+        if (start) q.set("from", new Date(`${start}T00:00:00`).getTime());
+    } // "All" sends nothing: from the beginning until now
     try {
         const res = await fetch(`json/${encodeURIComponent(name)}?${q}`);
         const data = await res.json();
