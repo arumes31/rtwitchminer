@@ -245,14 +245,13 @@ pub fn filter_data(mut data: Value, start: Option<i64>, end: Option<i64>) -> Val
     let previous = all
         .iter()
         .filter(|v| x(v) < start)
-        .max_by_key(|v| (x(v), y(v)))
+        .max_by_key(|v| x(v))
         .map(y);
-    series.sort_by_key(|v| (x(v), y(v)));
+    // by time only: the sort is stable and `max_by_key` takes the last of equals, so entries
+    // with the same timestamp stay in the order they were written
+    series.sort_by_key(|v| x(v));
     if series.is_empty()
-        && let Some(last) = all
-            .iter()
-            .filter(|v| x(v) <= start)
-            .max_by_key(|v| (x(v), y(v)))
+        && let Some(last) = all.iter().filter(|v| x(v) <= start).max_by_key(|v| x(v))
     {
         let b = y(last);
         series = vec![
@@ -437,6 +436,24 @@ struct Range {
     /// Range bounds in epoch ms, as the browser computes them in its own time zone.
     from: Option<i64>,
     to: Option<i64>,
+    /// A range preset: the last `days` × 24 h. Wins over `from` and `to`.
+    days: Option<i64>,
+}
+
+const DAY_MS: i64 = 86_400_000;
+
+impl Range {
+    /// The bounds for `filter_data`. A preset ends at `now` (the server clock that also stamps
+    /// the events), so "24h" is the last 24 hours, not yesterday and today.
+    fn bounds(&self, now: i64) -> (Option<i64>, Option<i64>) {
+        match self.days {
+            Some(d) if d > 0 => (
+                Some(now.saturating_sub(d.saturating_mul(DAY_MS))),
+                Some(now),
+            ),
+            _ => (self.from, self.to),
+        }
+    }
 }
 
 fn valid_name(name: &str) -> bool {
@@ -475,7 +492,8 @@ async fn streamer_json(
                 "The analytics file is not valid JSON.".to_string(),
             )
         })?;
-        Ok(filter_data(data, r.from, r.to))
+        let (from, to) = r.bounds(Timestamp::now().as_millisecond());
+        Ok(filter_data(data, from, to))
     })
     .await
     .unwrap_or_else(|_| Err((StatusCode::INTERNAL_SERVER_ERROR, "internal error".into())));
@@ -588,6 +606,68 @@ mod tests {
         let (from, to) = range(day - 300 * DAY, 2);
         let f = filter_data(data, from, to);
         assert!(f["series"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn equal_timestamps_keep_insertion_order() {
+        // timestamps are whole seconds: a bet and its refund can share one
+        let data = json!({"series": [
+            {"x": 500, "y": 80, "z": "Watch"},
+            {"x": 500, "y": 30, "z": "Prediction"},
+            {"x": 2000, "y": 90, "z": "Refund"},
+            {"x": 2000, "y": 40, "z": "Prediction"},
+            {"x": 2000, "y": 60, "z": "Win"}
+        ]});
+        let f = filter_data(data.clone(), Some(1000), Some(3000));
+        let ys: Vec<i64> = f["series"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["y"].as_i64().unwrap())
+            .collect();
+        assert_eq!(ys, vec![90, 40, 60]);
+        assert_eq!(f["previous"], 30);
+
+        // the "No Stream" line continues from the entry written last, not the highest one
+        let f = filter_data(data, Some(5000), Some(6000));
+        assert_eq!(f["series"][0]["y"], 60);
+    }
+
+    #[test]
+    fn preset_is_the_last_24_hours_from_now() {
+        let now = 20_000 * DAY_MS + 15 * 3_600_000; // 15:00 on some day
+        let range = |days| Range {
+            from: Some(1),
+            to: Some(2),
+            days,
+        };
+        let (from, to) = range(Some(1)).bounds(now);
+        assert_eq!((from, to), (Some(now - DAY_MS), Some(now)));
+        let data = json!({"series": [
+            {"x": now - DAY_MS - 1, "y": 1},
+            {"x": now - DAY_MS, "y": 2},
+            {"x": now, "y": 3},
+            {"x": now + 1, "y": 4}
+        ]});
+        let f = filter_data(data, from, to);
+        let ys: Vec<i64> = f["series"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["y"].as_i64().unwrap())
+            .collect();
+        assert_eq!(ys, vec![2, 3]);
+        assert_eq!(f["previous"], 1);
+
+        // the window moves with the clock
+        assert_eq!(range(Some(1)).bounds(now + 5).0, Some(now + 5 - DAY_MS));
+        assert_eq!(range(Some(7)).bounds(now).0, Some(now - 7 * DAY_MS));
+        // no preset, or a useless one: the caller's own bounds
+        for days in [None, Some(0), Some(-3)] {
+            assert_eq!(range(days).bounds(now), (Some(1), Some(2)));
+        }
+        // a huge value must not overflow
+        assert!(range(Some(i64::MAX)).bounds(now).0 < Some(0));
     }
 
     #[test]
