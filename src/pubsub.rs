@@ -408,7 +408,7 @@ fn prediction_channel(m: &Arc<Miner>, i: usize, kind: &str, d: &Value, timestamp
                 if matches!(status.as_str(), "RESOLVED" | "CANCELED") {
                     let (m, id) = (m.clone(), event_id.clone());
                     tokio::spawn(async move {
-                        tokio::time::sleep(std::time::Duration::from_secs(600)).await;
+                        tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
                         m.predictions.lock().unwrap().remove(&id);
                     });
                 }
