@@ -163,7 +163,7 @@ impl Bet {
         let o = &self.outcomes[choice];
         let mut amount = ((balance as f64 * self.settings.percentage / 100.0) as i64)
             .min(self.settings.max_points);
-        if self.settings.stealth_mode && amount >= o.top_points {
+        if self.settings.stealth_mode && o.top_points > 0 && amount >= o.top_points {
             amount = (o.top_points as f64 - rand::rng().random_range(1.0..5.0)) as i64;
         }
         let d = Decision {
