@@ -164,7 +164,8 @@ impl Bet {
         let mut amount = ((balance as f64 * self.settings.percentage / 100.0) as i64)
             .min(self.settings.max_points);
         if self.settings.stealth_mode && amount >= o.top_points {
-            amount = (o.top_points as f64 - rand::rng().random_range(1.0..5.0)) as i64;
+            // no top bet known yet gives 0: too small, so the bet is skipped
+            amount = ((o.top_points as f64 - rand::rng().random_range(1.0..5.0)) as i64).max(0);
         }
         let d = Decision {
             choice,

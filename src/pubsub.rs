@@ -404,6 +404,14 @@ fn prediction_channel(m: &Arc<Miner>, i: usize, kind: &str, d: &Value, timestamp
                     preds.remove(&event_id);
                     return;
                 }
+                // our bet's result may be lost in a reconnect: forget the entry later anyway
+                if matches!(status.as_str(), "RESOLVED" | "CANCELED") {
+                    let (m, id) = (m.clone(), event_id.clone());
+                    tokio::spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+                        m.predictions.lock().unwrap().remove(&id);
+                    });
+                }
                 p.status = status;
                 // once decided, the numbers stay as they were when the bet was placed
                 if p.bet.decision.is_none() {
