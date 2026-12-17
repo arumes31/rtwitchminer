@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="320" viewBox="0 0 1280 320" role="img" aria-labelledby="title description">
+<title id="title">rtwitchminer</title><desc id="description">Track Twitch activity in a local dashboard</desc>
+<style>
+@keyframes ambient{0%,100%{transform:translateX(-22px);opacity:.30}50%{transform:translateX(22px);opacity:.58}}
+@keyframes reveal{from{transform:translateY(8px);opacity:.75}to{transform:translateY(0);opacity:1}}
+@keyframes draw{from{stroke-dashoffset:76}to{stroke-dashoffset:0}}
+.ambient{animation:ambient 8s ease-in-out infinite} .heading{animation:reveal .65s ease-out both}
+.mark{stroke-dasharray:76;animation:draw 1.5s ease-out}
+@media (prefers-reduced-motion: reduce){*{animation:none!important}}
+</style>
+<defs><linearGradient id="wash"><stop stop-color="#6247a4"/><stop offset="1" stop-color="#a17df3"/></linearGradient><filter id="blur"><feGaussianBlur stdDeviation="30"/></filter><pattern id="dots" width="24" height="24" patternUnits="userSpaceOnUse"><circle cx="2" cy="2" r="1.25" fill="#102133" opacity=".06"/></pattern></defs>
+<rect width="1280" height="320" rx="28" fill="#eff6fc"/>
+<g class="ambient" filter="url(#blur)"><ellipse cx="955" cy="39" rx="260" ry="76" fill="#6247a4"/><ellipse cx="1110" cy="286" rx="252" ry="75" fill="#a17df3"/></g>
+<rect width="1280" height="320" rx="28" fill="url(#dots)"/>
+<rect x="76" y="58" width="73" height="73" rx="17" fill="url(#wash)"/>
+<path class="mark" d="M92 106l13-14 11 8 17-17" stroke="#fff" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+<g class="heading" font-family="system-ui, -apple-system, Segoe UI, sans-serif">
+<text x="179" y="118" fill="#102133" font-size="54" font-weight="750">rtwitchminer</text>
+<text x="76" y="198" fill="#102133" font-size="35" font-weight="650">Track Twitch activity in a local dashboard</text>
+<text x="76" y="248" fill="#304459" font-size="23">Rust · Docker · local analytics</text>
+</g></svg>
