@@ -1,6 +1,12 @@
-<p align="center">
-  <img src="./assets/readme/hero.svg?v=1" width="100%" alt="rtwitchminer: watches Twitch streams for you and collects channel points. One Rust binary, no browser, no Python, dashboard built in.">
-</p>
+<div align="center">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/banner-dark.svg">
+  <img alt="rtwitchminer: Track Twitch activity in a local dashboard" src=".github/assets/banner-light.svg" width="100%">
+</picture>
+
+**Track Twitch activity in a local dashboard.**
+
+</div>
 
 <p align="center">
   <a href="https://github.com/arumes31/rtwitchminer/actions/workflows/ci.yml"><img src="https://github.com/arumes31/rtwitchminer/actions/workflows/ci.yml/badge.svg" alt="CI status"></a>
@@ -43,26 +49,20 @@ one small static binary (or a distroless container image) in place of a Python r
 - A Twitch account.
 - Docker, **or** a release binary for Linux (x86-64, ARM64), Windows (x86-64) or macOS (Apple silicon).
 
-### Docker
+### Docker Compose (recommended)
+
+The first start needs a Twitch activation code. Keep the dashboard on the loopback binding below; it does not have a login. Configure the local files first:
 
 ```sh
-mkdir -p rtwitchminer/{cookies,logs,analytics} && cd rtwitchminer
+mkdir -p rtwitchminer/cookies rtwitchminer/logs rtwitchminer/analytics && cd rtwitchminer
 curl -sSLo config.toml https://raw.githubusercontent.com/arumes31/rtwitchminer/main/config.example.toml
 # edit config.toml: username, streamers, and set [analytics] enabled = true, host = "0.0.0.0"
 # (0.0.0.0 is inside the container; -p 127.0.0.1:... below keeps the dashboard on this machine)
 chmod 600 config.toml                              # it can hold webhook and bot secrets
 sudo chown -R 65532:65532 config.toml cookies logs analytics   # the image runs as an unprivileged user
-docker run -it --name rtwitchminer \
-  -v "$PWD/config.toml:/data/config.toml:ro" \
-  -v "$PWD/cookies:/data/cookies" -v "$PWD/logs:/data/logs" -v "$PWD/analytics:/data/analytics" \
-  -p 127.0.0.1:5000:5000 ghcr.io/arumes31/rtwitchminer:latest
 ```
 
-On the first start the log shows a code: open <https://www.twitch.tv/activate>, enter it, and the token
-is saved for later starts. Then run it detached (`-d --restart unless-stopped`) and open
-<http://127.0.0.1:5000>.
-
-`docker-compose.yml`:
+Save this as `docker-compose.yml` alongside `config.toml`:
 
 ```yaml
 services:
@@ -78,6 +78,27 @@ services:
       - ./logs:/data/logs
       - ./analytics:/data/analytics
 ```
+
+```sh
+docker compose up -d
+docker compose logs -f miner
+```
+
+Enter the code printed in the log at <https://www.twitch.tv/activate>. After activation, open <http://127.0.0.1:5000> when analytics are enabled. The token is stored under `cookies/`; don't share it.
+
+<details><summary>Standalone docker run</summary>
+
+Use the same files and permission setup:
+
+```sh
+docker run -it --name rtwitchminer \
+  -v "$PWD/config.toml:/data/config.toml:ro" \
+  -v "$PWD/cookies:/data/cookies" -v "$PWD/logs:/data/logs" -v "$PWD/analytics:/data/analytics" \
+  -p 127.0.0.1:5000:5000 ghcr.io/arumes31/rtwitchminer:latest
+
+```
+
+</details>
 
 ### Binary
 
@@ -149,182 +170,23 @@ What the dashboard does on its own:
 To report a vulnerability, use
 [GitHub's private reporting](https://github.com/arumes31/rtwitchminer/security/advisories/new).
 
-## Project Architecture
+## Documentation
 
-<p align="center">
-  <img src="./assets/readme/architecture.svg?v=1" width="100%" alt="Architecture: the miner talks to four Twitch services (GraphQL API, PubSub over WebSocket, chat over WebSocket, watch events). On your machine it stores the token, point history and logs, serves the dashboard on loopback and sends notifications to Discord, Telegram or a webhook.">
-</p>
-
-One process, one async runtime (tokio), no database:
-
-1. **Login** (`twitch.rs`): the TV device code flow yields an OAuth token, checked against the configured
-   login before it is saved.
-2. **Events** (`pubsub.rs`): Twitch PubSub over WebSocket reports points earned, bonus chests, stream
-   up/down, raids, moments and predictions. State changes apply in the order received; slow follow-ups
-   (GraphQL calls) run in the background.
-3. **Watch loop** (`miner.rs`): it picks up to two online channels by priority and reports a minute
-   watched for each, the way a player would: playback token, playlist, segment, then the watch event.
-4. **Predictions** (`bet.rs`): when a prediction opens, a bet is scheduled for the configured moment,
-   then re-checked against the current status and balance before it is placed.
-5. **Chat** (`chat.rs`): one IRC connection over WebSocket for all channels, with joins paced at
-   Twitch's limit.
-6. **Output**: point history goes to `analytics/<user>/<streamer>.json` through one writer thread
-   (`analytics.rs`), which also serves the dashboard with axum; `notify.rs` forwards events.
-
-No browser runs. The miner fetches two pages over HTTPS and reads values from them with regular
-expressions: the Twitch home page for the current client build id, and a channel page for the settings
-script that holds the watch event URL.
-
-## Technology Stack
-
-| Area | Technology |
-| --- | --- |
-| Language | Rust, edition 2024, minimum version 1.88 |
-| Async runtime | tokio 1 |
-| HTTP client | reqwest 0.12 with rustls (no OpenSSL) |
-| WebSocket | tokio-tungstenite 0.27 with rustls and webpki roots |
-| Dashboard server | axum 0.8 |
-| Dashboard frontend | plain JavaScript and CSS, ApexCharts 3.42.0 (vendored) |
-| Config and data | TOML (`toml` 0.9), JSON (`serde`, `serde_json`) |
-| Time and logging | `jiff` with a bundled time zone database, `tracing` with daily rotated files |
-| Container | `rust:1.100-alpine` build stage, `gcr.io/distroless/static-debian12:nonroot` runtime |
-| CI | GitHub Actions, cargo-deny, CodeQL, Dependabot |
-
-## Project Structure
-
-```text
-src/
-  main.rs        startup, logging, shutdown
-  config.rs      config.toml types, defaults and validation
-  twitch.rs      login, GraphQL client, watch events
-  pubsub.rs      PubSub WebSocket client and event handling
-  chat.rs        IRC chat presence and mentions
-  miner.rs       shared state, watch loop, predictions, drops
-  streamer.rs    per-channel state and settings
-  bet.rs         prediction maths
-  drops.rs       drop campaigns and progress
-  analytics.rs   point history files and the dashboard server
-  notify.rs      Discord, Telegram and webhook notifications
-assets/          dashboard page, script, style; vendor/ holds ApexCharts
-assets/readme/   images for this README
-.github/         CI, CodeQL, Docker, release workflows; Dependabot
-config.example.toml   every option with its default
-deny.toml             cargo-deny rules (advisories, licenses, sources)
-Dockerfile            static musl build into a distroless image
-```
-
-## Development Workflow
-
-1. Work on a branch; `main` only changes through pull requests.
-2. Before pushing, run what CI runs:
-
-   ```sh
-   cargo fmt --all --check
-   cargo clippy --all-targets --locked -- -D warnings
-   cargo test --locked
-   ```
-
-   Without a local toolchain, the build image works too:
-
-   ```sh
-   docker run --rm -v "$PWD:/src" -w /src rust:1.100-alpine \
-     sh -c "apk add --no-cache musl-dev && cargo test --locked"
-   ```
-
-3. Open a pull request. CI runs formatting, clippy, tests on Linux, Windows and macOS, a build with the
-   minimum Rust version, `cargo doc`, cargo-deny (advisories, licenses, sources), CodeQL and a container
-   build.
-4. Pull requests are squash-merged once CI is green.
-
-Releases: a `v*` tag builds binaries for the four targets and publishes a multi-arch image to
-`ghcr.io/arumes31/rtwitchminer` with a build provenance attestation. Dependabot proposes updates for
-crates, GitHub Actions and the Docker base images every week; actions are pinned by commit SHA and base
-images by digest.
-
-## Coding Standards
-
-- `rustfmt` defaults and `clippy` with warnings as errors. No `unsafe`.
-- Errors are `anyhow::Result` with context. A failed Twitch request is logged and retried by the caller's
-  loop; it does not end the process.
-- Comments say why, not what. A known shortcut is marked `shortcut: <limit>, <when to upgrade>`.
-- Validate at the edges: config values in `config.rs`, request paths and headers in `analytics.rs`.
-  Never log tokens or raw login responses; notification errors are logged without the URL.
-- The dashboard builds DOM with `textContent`. Text that goes into an HTML string must pass `esc()`.
-  Keep scripts in files: the Content-Security-Policy blocks inline script.
-- Assets are served from the binary. Do not add CDN links.
-- Prefer the standard library and the crates already in `Cargo.toml` over a new dependency.
-
-## Testing
-
-Tests are unit tests next to the code they cover (`#[cfg(test)] mod tests` in each file) and run with
-`cargo test`. They cover the parts that can be wrong without Twitch noticing: prediction maths and
-strategies, PubSub message parsing, refund accounting, watch priority, drop progress, config parsing
-(the example config must parse), analytics file handling, and the security checks (path names, host
-header, rate limiter, login validation, token file mode).
-
-There are no tests against the live Twitch API; that part is checked by running the miner. New logic
-with a branch, a parser or a security check gets a test.
+- [Architecture, stack, development and tests](docs/reference.md#project-architecture)
+- [Moving from the Python miner](docs/reference.md#moving-from-the-python-miner)
+- [Troubleshooting](docs/reference.md#troubleshooting)
 
 ## Contributing
 
 Issues and pull requests are welcome.
 
 - Keep a change small and say what it fixes. Add a test when it changes logic.
-- Follow the [coding standards](#coding-standards) and run the checks from the
-  [development workflow](#development-workflow).
+- Follow the [coding standards](docs/reference.md#coding-standards) and run the checks from the
+  [development workflow](docs/reference.md#development-workflow).
 - Good examples to follow: `settle` in [`src/pubsub.rs`](src/pubsub.rs) for a small pure function with its
   test, `host_allowed` in [`src/analytics.rs`](src/analytics.rs) for a check at a trust boundary, and
   `BetConfig::check` in [`src/config.rs`](src/config.rs) for config validation.
 - Update this README and `config.example.toml` when behaviour or an option changes.
-
-## Moving from the Python miner
-
-- **Analytics**: the JSON files in `analytics/<user>/` have the same format. Point the volume at the old
-  folder and the history carries over.
-- **Login**: the Python miner keeps its token in a pickle. Either log in again, or convert it once:
-
-  ```sh
-  python3 -c "import pickle,json,sys; c={x['name']:x['value'] for x in pickle.load(open(sys.argv[1],'rb'))}; print(json.dumps({'auth-token': c['auth-token']}))" cookies/<user>.pkl > cookies/<user>.json
-  ```
-
-- **Config**: write `config.toml` from the values in your `run.py`.
-
-<details>
-<summary>Differences from upstream</summary>
-
-- Config is TOML instead of a Python script; the password option is gone (Twitch login is device-code only).
-- The client version and the watch event URL are cached for an hour instead of fetched before every request.
-- A corrupt analytics file is moved aside (`*.corrupt-<time>`) instead of failing every write.
-- The dashboard is redesigned: a searchable sidebar for many channels, range presets, stat cards and a
-  points-by-reason breakdown. It needs no jQuery or Bulma, and its log view sends only the tail of the log.
-- Drop campaigns are matched to streams by game id.
-- Chat presence uses one IRC connection for all channels (joins paced at Twitch's limit), not one per channel.
-- Discord messages are sent one at a time and retried after a rate limit; a PubSub `RECONNECT` reconnects
-  within seconds.
-- Prediction refunds are netted out of the REFUND history correctly (upstream undid 0 points).
-- The dashboard's `/json` endpoint takes `from`/`to` in epoch milliseconds; upstream's
-  `startDate`/`endDate` are gone.
-- The generic webhook sends `POST` with a JSON body (`event_name`, `message`) by default; upstream's
-  query-string format needs `method = "GET"`. A `POST` no longer carries the query string.
-- Chat mention notifications are limited to 5 per minute (every mention is still logged).
-- `username` and every streamer name must be a Twitch login (letters, digits, `_`).
-- The dashboard refuses host names it does not know (see [Dashboard access](#dashboard-access)).
-- Not ported: Matrix, Pushover and Gotify notifications, and the browser cookie login fallback.
-
-</details>
-
-## Troubleshooting
-
-- **Points stop and the log says `Error while trying to send minute watched`**: watch time is reported to
-  `spade.twitch.tv` (the URL is read from Twitch's settings script). Ad and tracker blocklists in DNS
-  filters such as Pi-hole, AdGuard or NextDNS often block that host. Allow it, or give the container its
-  own resolver (`dns: [1.1.1.1]` in compose).
-- **`ERR_BADAUTH`**: the saved token expired. Delete `cookies/<user>.json` and log in again.
-- **The dashboard answers `403 This host name is not allowed`**: you opened it by a name. Use the IP
-  address, or add the name to `allowed_hosts` under `[analytics]`.
-- **Log level**: keep `file_level = "info"`. `debug` writes every GraphQL response (up to 2000 characters
-  each) and every PubSub message, which is large and includes account data and stream playback tokens;
-  the dashboard shows the log to everyone who can open it.
 
 ## License
 
