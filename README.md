@@ -281,11 +281,9 @@ Issues and pull requests are welcome.
 
 - **Analytics**: the JSON files in `analytics/<user>/` have the same format. Point the volume at the old
   folder and the history carries over.
-- **Login**: the Python miner keeps its token in a pickle. Either log in again, or convert it once:
-
-  ```sh
-  python3 -c "import pickle,json,sys; c={x['name']:x['value'] for x in pickle.load(open(sys.argv[1],'rb'))}; print(json.dumps({'auth-token': c['auth-token']}))" cookies/<user>.pkl > cookies/<user>.json
-  ```
+- **Login**: sign in again using rtwitchminer’s normal Twitch login flow. Do not
+  import the Python miner’s pickle file; loading an untrusted pickle can execute
+  code. The new login creates a fresh token file for rtwitchminer.
 
 - **Config**: write `config.toml` from the values in your `run.py`.
 
